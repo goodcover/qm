@@ -41,6 +41,15 @@ export class McpCallError extends Error {
   }
 }
 
+class DeterministicDiscoveryError extends Error {}
+
+export function isDeterministicDiscoveryError(error: unknown): boolean {
+  return (
+    error instanceof DeterministicDiscoveryError ||
+    (error instanceof McpCallError && error.cause instanceof DeterministicDiscoveryError)
+  );
+}
+
 export function mcpResultText(result: CallToolResult): string {
   return result.content
     .flatMap((c) => (c.type === "text" ? [c.text] : []))
@@ -107,20 +116,37 @@ interface ToolListing {
   list(): Promise<McpRemoteTool[]>;
 }
 
-export type ToolListings = LRUCache<string, McpRemoteTool[], ToolListing>;
+type ToolListingEntry = { tools: McpRemoteTool[]; error?: undefined } | { tools?: undefined; error: unknown };
+
+export interface ToolListings {
+  fetch(key: string, options: { allowStale?: boolean; context: ToolListing }): Promise<McpRemoteTool[] | undefined>;
+  clear(): void;
+}
 
 export function toolListings(): ToolListings {
-  return new LRUCache<string, McpRemoteTool[], ToolListing>({
+  const cache = new LRUCache<string, ToolListingEntry, ToolListing>({
     max: LISTING_CACHE_MAX,
     ttl: LISTING_TTL_MS,
     allowStale: true,
     ignoreFetchAbort: true,
     fetchMethod: (_key, stale, { context, options }) =>
-      context.list().catch((error: unknown) => {
-        if (!stale || !options.allowStale) throw error;
-        return reportFailureAs(context.label, stale)(error);
-      }),
+      context
+        .list()
+        .then((tools): ToolListingEntry => ({ tools }))
+        .catch((error: unknown): ToolListingEntry => {
+          if (isDeterministicDiscoveryError(error)) return { error };
+          if (!stale?.tools || !options.allowStale) throw error;
+          return { tools: reportFailureAs(context.label, stale.tools)(error) };
+        }),
   });
+  return {
+    async fetch(key, options) {
+      const entry = await cache.fetch(key, options);
+      if (entry?.error !== undefined) throw entry.error;
+      return entry?.tools;
+    },
+    clear: () => cache.clear(),
+  };
 }
 
 const skillsPageSchema = z.object({
@@ -307,7 +333,9 @@ export function createMcpClient(opts: {
           do {
             const page = await client.listTools(cursor === undefined ? undefined : { cursor });
             if (tools.length + page.tools.length > maxTools || cursors.size >= maxTools)
-              throw new Error(`MCP tool discovery exceeds ${maxTools} tools or pages; inventory was not loaded`);
+              throw new DeterministicDiscoveryError(
+                `MCP tool discovery exceeds ${maxTools} tools or pages; inventory was not loaded`,
+              );
             for (const t of page.tools) {
               const tool = {
                 name: t.name,
@@ -315,13 +343,16 @@ export function createMcpClient(opts: {
                 inputSchema: t.inputSchema,
                 ...(t.annotations ? { annotations: t.annotations } : {}),
               };
-              bytes += Buffer.byteLength(JSON.stringify(tool));
+              if (maxResponseBytes !== undefined) bytes += Buffer.byteLength(JSON.stringify(tool));
               tools.push(tool);
             }
             if (maxResponseBytes !== undefined && bytes > maxResponseBytes)
-              throw new Error(`${endpoint.origin} listed tools larger than ${maxResponseBytes} bytes in all`);
+              throw new DeterministicDiscoveryError(
+                `${endpoint.origin} listed tools larger than ${maxResponseBytes} bytes in all`,
+              );
             cursor = page.nextCursor;
-            if (cursor && cursors.has(cursor)) throw new Error("MCP tools/list returned a repeated cursor");
+            if (cursor && cursors.has(cursor))
+              throw new DeterministicDiscoveryError("MCP tools/list returned a repeated cursor");
             if (cursor) cursors.add(cursor);
           } while (cursor);
           const about = (client.getServerVersion()?.description || client.getInstructions() || "").trim();

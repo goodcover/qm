@@ -11,8 +11,8 @@ import { LRUCache } from "lru-cache";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { onTenantLoad, perTenant } from "../tenants/cache.ts";
 import {
-  McpCallError,
   createMcpClient,
+  isDeterministicDiscoveryError,
   mcpResultText,
   toolListings,
   type McpRemoteTool,
@@ -158,6 +158,7 @@ export interface McpToolService {
 }
 
 class SignInRequired extends Error {}
+class MissingMcpAuth extends Error {}
 
 type RemoteTool = NonNullable<McpServer["tools"]>[number];
 type SharedListing = { listing?: McpListing; error?: unknown };
@@ -329,7 +330,8 @@ export function createMcpToolService(opts: {
   async function serverAuth(server: McpServer): Promise<McpAuth> {
     if (server.auth !== "organization") return mcpServerAuth(server);
     const token = await opts.organizationBearer?.();
-    if (!token) throw new Error(`MCP server ${server.id} acts for this workspace's organization, and none is linked`);
+    if (!token)
+      throw new MissingMcpAuth(`MCP server ${server.id} acts for this workspace's organization, and none is linked`);
     return { mode: "bearer", token };
   }
 
@@ -344,11 +346,11 @@ export function createMcpToolService(opts: {
     return client;
   }
 
-  async function tokenClient(server: McpServer, principalId?: string): Promise<McpClient> {
-    if (server.auth === "oauth-user" && mcpOAuthHostConflict(server, await opts.servers.list()))
-      throw new Error(`MCP server ${server.id} has a conflicting OAuth credential host`);
+  async function tokenClient(server: McpServer, principalId?: string, allServers?: McpServer[]): Promise<McpClient> {
+    if (server.auth === "oauth-user" && mcpOAuthHostConflict(server, allServers ?? (await opts.servers.list())))
+      throw new MissingMcpAuth(`MCP server ${server.id} has a conflicting OAuth credential host`);
     if (!principalId || !server.credentialHost || !opts.userTokens) {
-      throw new Error(`MCP server ${server.id} requires a connected user account`);
+      throw new MissingMcpAuth(`MCP server ${server.id} requires a connected user account`);
     }
     const token = await opts.userTokens.connectorAccessToken(
       server.credentialHost,
@@ -357,26 +359,30 @@ export function createMcpToolService(opts: {
     );
     if (!token) {
       if (server.auth === "oauth-user") throw new SignInRequired(signInMessage(server));
-      throw new Error(`Connect your account for MCP server ${server.id} before using this tool`);
+      throw new MissingMcpAuth(`Connect your account for MCP server ${server.id} before using this tool`);
     }
     return createMcpClient({ url: server.url, auth: { mode: "bearer", token }, fetch: opts.fetch });
   }
 
-  async function discoveryClient(server: McpServer): Promise<McpClient> {
-    return server.auth === "oauth" ? tokenClient(server, server.oauthPrincipalId) : clientFor(server);
+  async function discoveryClient(server: McpServer, allServers?: McpServer[]): Promise<McpClient> {
+    return server.auth === "oauth" ? tokenClient(server, server.oauthPrincipalId, allServers) : clientFor(server);
   }
 
-  async function callerClient(server: McpServer, principalId?: string): Promise<McpClient> {
-    if (server.auth === "oauth-user") return tokenClient(server, principalId);
+  async function callerClient(server: McpServer, principalId?: string, allServers?: McpServer[]): Promise<McpClient> {
+    if (server.auth === "oauth-user") return tokenClient(server, principalId, allServers);
     const scope = server.credentialScope ?? "shared";
-    if (scope === "shared") return discoveryClient(server);
+    if (scope === "shared") return discoveryClient(server, allServers);
     if (scope !== "per-user") throw new Error("invalid MCP credential scope");
-    return tokenClient(server, principalId);
+    return tokenClient(server, principalId, allServers);
   }
 
-  async function catalogTools(server: McpServer, principalId?: string): Promise<RemoteTool[]> {
+  async function catalogTools(
+    server: McpServer,
+    principalId?: string,
+    allServers?: McpServer[],
+  ): Promise<RemoteTool[]> {
     const { catalogs } = tenantState();
-    const client = await callerClient(server, principalId);
+    const client = await callerClient(server, principalId, allServers);
     const perPerson = server.attestActor || server.credentialScope === "per-user";
     const key = `${server.id}\0${server.updatedAt}\0${perPerson ? (principalId ?? "") : ""}`;
     const listing = await catalogs.fetch(key, {
@@ -440,8 +446,9 @@ export function createMcpToolService(opts: {
     return run;
   }
 
-  async function listServer(server: McpServer): Promise<McpListing> {
-    if (!shared(server)) return (await discoveryClient(server)).listTools({ headers: headersFor(server, undefined) });
+  async function listServer(server: McpServer, allServers?: McpServer[]): Promise<McpListing> {
+    if (!shared(server))
+      return (await discoveryClient(server, allServers)).listTools({ headers: headersFor(server, undefined) });
     const entry = await sharedListings.fetch(server.url, { context: server });
     if (!entry?.listing) throw entry?.error ?? new Error("the shared tool listing expired before the server answered");
     return entry.listing;
@@ -460,7 +467,11 @@ export function createMcpToolService(opts: {
     }
   }
 
-  async function serverTools(server: McpServer, previous: McpToolDescriptor[]): Promise<McpToolDescriptor[]> {
+  async function serverTools(
+    server: McpServer,
+    previous: McpToolDescriptor[],
+    allServers?: McpServer[],
+  ): Promise<McpToolDescriptor[]> {
     if (server.catalog) return [catalogDescriptor(server)];
     const next: McpToolDescriptor[] = [];
     try {
@@ -481,7 +492,7 @@ export function createMcpToolService(opts: {
         tools = server.tools ?? [];
         if (!tools.length) return next;
       } else {
-        const listing = await listServer(server);
+        const listing = await listServer(server, allServers);
         tools = listing.tools;
         about = listing.about ?? about;
       }
@@ -489,7 +500,7 @@ export function createMcpToolService(opts: {
       record("list", server.id, `ok tools=${tools.length}`);
     } catch (e) {
       record("list", server.id, `error: ${errMessage(e)}`);
-      if (e instanceof McpCallError) {
+      if (!(e instanceof MissingMcpAuth) && !isDeterministicDiscoveryError(e)) {
         const kept = previous.filter((t) => t.serverId === server.id);
         if (kept.length) return kept;
       }
@@ -506,7 +517,7 @@ export function createMcpToolService(opts: {
     for (const s of conflicting) record("list", s.id, "error: conflicting OAuth credential host");
     const servers = all.filter((s) => s.enabled && !conflicting.includes(s));
     const previous = state.snapshot;
-    const next = await Promise.all(servers.map((s) => serverTools(s, previous)));
+    const next = await Promise.all(servers.map((s) => serverTools(s, previous, all)));
     state.snapshot = unique(next.flat());
     state.perUserServers = new Map(servers.filter((s) => !s.catalog && s.auth === "oauth-user").map((s) => [s.id, s]));
     state.servers = new Map(servers.map((s) => [s.id, s]));
@@ -641,7 +652,9 @@ export function createMcpToolService(opts: {
           if (!apps.length) return [];
           let listed = new Set<string>();
           try {
-            listed = new Set((await catalogTools(server, principalId)).flatMap((tool) => tool.name.split(".", 1)));
+            listed = new Set(
+              (await catalogTools(server, principalId, servers)).flatMap((tool) => tool.name.split(".", 1)),
+            );
           } catch (e) {
             record("list", server.id, `app status error: ${errMessage(e)}`, principalId);
           }

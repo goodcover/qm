@@ -282,8 +282,7 @@ test("a scratch computer carries current org skill files at the scoped paths, ne
       resolution: { writableScopeId: "channel:room", readOnlyScopeIds: [], orgScopeId: "org:default-org" },
       scopeId: "channel:room",
       memoryScopeId: "channel:room",
-      turnSessionDir: "turn/s",
-      turnFilesDir: "turn/s/t",
+      turnSessionKey: "s",
       transferId: "t",
       connectorEnv: {},
       visibleSkillsForTurn: async (sources?: readonly string[]) => {

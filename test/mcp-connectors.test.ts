@@ -106,7 +106,7 @@ test("mcp client fails explicitly rather than returning a truncated oversized in
     await assert.rejects(service.call("crm", { operation, tool: "t0" }), (e: Error) =>
       String(e.cause).includes("inventory was not loaded"),
     );
-  assert.equal(mcp.requests.filter((r) => r.rpc === "tools/list").length, 9);
+  assert.equal(mcp.requests.filter((r) => r.rpc === "tools/list").length, 6);
 });
 
 test("mcp client rejects pagination cycles instead of returning a partial list", async (t) => {
@@ -913,6 +913,28 @@ test("connector apps are connected only when the person's tool list includes the
     (await status("jörg@example.com")).map(([, , connected]) => connected),
     [false, false, false],
   );
+  const users = tokenStore();
+  await users.setConnectorToken("apps.example.com", "alice@example.com", { accessToken: "tok" });
+  const oauthStore = createMcpServerStore(testMap<McpServer>());
+  const oauthService = createMcpToolService({ fetch: loopbackFetch, servers: oauthStore, userTokens: users });
+  t.after(() => oauthService.close());
+  await oauthStore.put(
+    server({
+      id: "oauth-host",
+      url: mcp.url,
+      catalog: true,
+      auth: "oauth-user",
+      credentialHost: "apps.example.com",
+      apps,
+    }),
+  );
+  const loaded = await oauthStore.list();
+  const listCalls = t.mock.method(oauthStore, "list");
+  assert.deepEqual(
+    (await oauthService.appConnections("alice@example.com", loaded)).map((entry) => entry.connected),
+    [true, true, false],
+  );
+  assert.equal(listCalls.mock.callCount(), 0);
   service.close();
 });
 
