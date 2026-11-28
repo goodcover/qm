@@ -44,10 +44,7 @@ export class McpCallError extends Error {
 class DeterministicDiscoveryError extends Error {}
 
 export function isDeterministicDiscoveryError(error: unknown): boolean {
-  return (
-    error instanceof DeterministicDiscoveryError ||
-    (error instanceof McpCallError && error.cause instanceof DeterministicDiscoveryError)
-  );
+  return error instanceof McpCallError && error.cause instanceof DeterministicDiscoveryError;
 }
 
 export function mcpResultText(result: CallToolResult): string {
@@ -134,14 +131,18 @@ export function toolListings(): ToolListings {
         .list()
         .then((tools): ToolListingEntry => ({ tools }))
         .catch((error: unknown): ToolListingEntry => {
-          if (isDeterministicDiscoveryError(error)) return { error };
+          if (isDeterministicDiscoveryError(error))
+            return stale?.tools && options.allowStale ? reportFailureAs(context.label, { error })(error) : { error };
           if (!stale?.tools || !options.allowStale) throw error;
           return { tools: reportFailureAs(context.label, stale.tools)(error) };
         }),
   });
   return {
     async fetch(key, options) {
-      const entry = await cache.fetch(key, options);
+      const allowStale =
+        options.allowStale !== false &&
+        cache.get(key, { allowStale: true, noDeleteOnStaleGet: true, updateAgeOnGet: false })?.error === undefined;
+      const entry = await cache.fetch(key, { ...options, allowStale });
       if (entry?.error !== undefined) throw entry.error;
       return entry?.tools;
     },
@@ -270,7 +271,7 @@ export function createMcpClient(opts: {
       fetch: async (url, init) => {
         const target = new URL(url);
         if (endpoint.protocol === "https:" && target.protocol !== "https:")
-          throw new Error(
+          throw new DeterministicDiscoveryError(
             `${endpoint.origin} sent QM to ${target.origin}, and an https server's requests stay on https`,
           );
         const response = await fetchFn(url, {
@@ -282,7 +283,9 @@ export function createMcpClient(opts: {
         });
         if (maxResponseBytes === undefined) return response;
         return boundedResponse(response, maxResponseBytes, () => {
-          const error = new Error(`${new URL(url).origin} sent a response larger than ${maxResponseBytes} bytes`);
+          const error = new DeterministicDiscoveryError(
+            `${new URL(url).origin} sent a response larger than ${maxResponseBytes} bytes`,
+          );
           overflow.abort(error);
           return error;
         });
@@ -295,19 +298,20 @@ export function createMcpClient(opts: {
       opened = true;
       return await work(client, stop);
     } catch (e) {
-      const status = httpStatus(e);
+      const cause = overflow.signal.aborted ? overflow.signal.reason : e;
+      const status = httpStatus(cause);
       throw new McpCallError(`mcp ${op} failed${status ? ` (HTTP ${status})` : ""}`, {
         ...(status ? { status } : {}),
-        ...(e instanceof OAuthError ? { code: e.errorCode } : {}),
+        ...(cause instanceof OAuthError ? { code: cause.errorCode } : {}),
         ...(opened
           ? {
               answered:
-                e instanceof McpError
-                  ? e.code !== ErrorCode.RequestTimeout && e.code !== ErrorCode.ConnectionClosed
+                cause instanceof McpError
+                  ? cause.code !== ErrorCode.RequestTimeout && cause.code !== ErrorCode.ConnectionClosed
                   : (status ?? 500) < 500,
             }
           : { unsent: true }),
-        cause: e,
+        cause,
       });
     } finally {
       detached = stop.aborted;
