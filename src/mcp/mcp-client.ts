@@ -240,6 +240,34 @@ export interface McpSkillClient {
   readSkills(limits: McpSkillLimits): Promise<McpSkill[]>;
 }
 
+function truncatedResponse(response: Response, maxBytes: number): Response {
+  if (!response.body) return response;
+  const reader = response.body.getReader();
+  let remaining = maxBytes;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      if (value.byteLength <= remaining) {
+        remaining -= value.byteLength;
+        controller.enqueue(value);
+        return;
+      }
+      if (remaining > 0) controller.enqueue(value.subarray(0, remaining));
+      remaining = 0;
+      void reader.cancel().catch(swallowAs("bounded response cancel", undefined));
+      controller.close();
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
 export function createMcpClient(opts: {
   url: string;
   auth: McpAuth;
@@ -291,21 +319,7 @@ export function createMcpClient(opts: {
           ),
         });
         if (maxResponseBytes === undefined) return response;
-        if (!response.ok) {
-          if (Number(response.headers.get("content-length")) > maxResponseBytes) {
-            void response.body?.cancel().catch(swallowAs("bounded response cancel", undefined));
-            return new Response(null, {
-              status: response.status,
-              statusText: response.statusText,
-              headers: response.headers,
-            });
-          }
-          return boundedResponse(
-            response,
-            maxResponseBytes,
-            () => new Error(`${new URL(url).origin} sent a response larger than ${maxResponseBytes} bytes`),
-          );
-        }
+        if (!response.ok) return truncatedResponse(response, maxResponseBytes);
         return boundedResponse(response, maxResponseBytes, () => {
           const error = new DeterministicDiscoveryError(
             `${new URL(url).origin} sent a response larger than ${maxResponseBytes} bytes`,
