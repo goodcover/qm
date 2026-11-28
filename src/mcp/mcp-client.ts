@@ -291,11 +291,26 @@ export function createMcpClient(opts: {
           ),
         });
         if (maxResponseBytes === undefined) return response;
+        if (!response.ok) {
+          if (Number(response.headers.get("content-length")) > maxResponseBytes) {
+            void response.body?.cancel().catch(swallowAs("bounded response cancel", undefined));
+            return new Response(null, {
+              status: response.status,
+              statusText: response.statusText,
+              headers: response.headers,
+            });
+          }
+          return boundedResponse(
+            response,
+            maxResponseBytes,
+            () => new Error(`${new URL(url).origin} sent a response larger than ${maxResponseBytes} bytes`),
+          );
+        }
         return boundedResponse(response, maxResponseBytes, () => {
           const error = new DeterministicDiscoveryError(
             `${new URL(url).origin} sent a response larger than ${maxResponseBytes} bytes`,
           );
-          if (response.ok) overflow.abort(error);
+          overflow.abort(error);
           return error;
         });
       },
@@ -307,12 +322,11 @@ export function createMcpClient(opts: {
       opened = true;
       return await work(client, stop);
     } catch (e) {
-      const distinct =
-        e instanceof StreamableHTTPError ||
-        e instanceof UnauthorizedError ||
-        e instanceof OAuthError ||
-        (e instanceof McpError && e.code !== ErrorCode.RequestTimeout && e.code !== ErrorCode.ConnectionClosed);
-      const cause = overflow.signal.aborted && !distinct ? overflow.signal.reason : e;
+      const fromOverflow =
+        e === overflow.signal.reason ||
+        (e instanceof Error && e.name === "AbortError") ||
+        (e instanceof McpError && (e.code === ErrorCode.RequestTimeout || e.code === ErrorCode.ConnectionClosed));
+      const cause = overflow.signal.aborted && fromOverflow ? overflow.signal.reason : e;
       const status = httpStatus(cause);
       throw new McpCallError(`mcp ${op} failed${status ? ` (HTTP ${status})` : ""}`, {
         ...(status ? { status } : {}),
