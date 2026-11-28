@@ -8,7 +8,7 @@ import { LRUCache } from "lru-cache";
 import { z } from "zod";
 import { boundedResponse } from "../util/bytes.ts";
 import { reportFailureAs, swallowAs } from "../util/errors.ts";
-import { publicFetch, type AddressFetch } from "../util/network.ts";
+import { PrivateNetworkAddressError, publicFetch, type AddressFetch } from "../util/network.ts";
 import { trimTrailingSlashes } from "../util/text.ts";
 
 export const CATALOG_MAX_TOOLS = 5_000;
@@ -44,7 +44,11 @@ export class McpCallError extends Error {
 class DeterministicDiscoveryError extends Error {}
 
 export function isDeterministicDiscoveryError(error: unknown): boolean {
-  return error instanceof McpCallError && error.cause instanceof DeterministicDiscoveryError;
+  return (
+    error instanceof DeterministicDiscoveryError ||
+    (error instanceof McpCallError &&
+      (error.cause instanceof DeterministicDiscoveryError || error.cause instanceof PrivateNetworkAddressError))
+  );
 }
 
 export function mcpResultText(result: CallToolResult): string {
@@ -242,8 +246,13 @@ export function createMcpClient(opts: {
   fetch?: AddressFetch;
   maxResponseBytes?: number;
 }): McpClient & McpSkillClient {
-  const trimmed = trimTrailingSlashes(opts.url);
-  const endpoint = new URL(new URL(trimmed).pathname === "/" ? `${trimmed}/mcp` : trimmed);
+  let endpoint: URL;
+  try {
+    const trimmed = trimTrailingSlashes(opts.url);
+    endpoint = new URL(new URL(trimmed).pathname === "/" ? `${trimmed}/mcp` : trimmed);
+  } catch (cause) {
+    throw new DeterministicDiscoveryError(`invalid MCP server URL: ${opts.url}`, { cause });
+  }
   const { auth, maxResponseBytes } = opts;
   const fetchFn = opts.fetch ?? publicFetch;
   const authProvider =
@@ -286,7 +295,7 @@ export function createMcpClient(opts: {
           const error = new DeterministicDiscoveryError(
             `${new URL(url).origin} sent a response larger than ${maxResponseBytes} bytes`,
           );
-          overflow.abort(error);
+          if (response.ok) overflow.abort(error);
           return error;
         });
       },
@@ -298,7 +307,12 @@ export function createMcpClient(opts: {
       opened = true;
       return await work(client, stop);
     } catch (e) {
-      const cause = overflow.signal.aborted ? overflow.signal.reason : e;
+      const distinct =
+        e instanceof StreamableHTTPError ||
+        e instanceof UnauthorizedError ||
+        e instanceof OAuthError ||
+        (e instanceof McpError && e.code !== ErrorCode.RequestTimeout && e.code !== ErrorCode.ConnectionClosed);
+      const cause = overflow.signal.aborted && !distinct ? overflow.signal.reason : e;
       const status = httpStatus(cause);
       throw new McpCallError(`mcp ${op} failed${status ? ` (HTTP ${status})` : ""}`, {
         ...(status ? { status } : {}),

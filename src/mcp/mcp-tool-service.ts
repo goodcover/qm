@@ -11,6 +11,7 @@ import { LRUCache } from "lru-cache";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { onTenantLoad, perTenant } from "../tenants/cache.ts";
 import {
+  McpCallError,
   createMcpClient,
   isDeterministicDiscoveryError,
   mcpResultText,
@@ -29,7 +30,6 @@ import {
   attestedPerson,
   attestedActorHeaders,
   OutsideAudience,
-  UnattestableActor,
   type AttestingTurn,
 } from "../directory/person.ts";
 import type { AddressFetch } from "../util/network.ts";
@@ -159,7 +159,6 @@ export interface McpToolService {
 }
 
 class SignInRequired extends Error {}
-class MissingMcpAuth extends Error {}
 
 type RemoteTool = NonNullable<McpServer["tools"]>[number];
 type SharedListing = { listing?: McpListing; error?: unknown };
@@ -331,8 +330,7 @@ export function createMcpToolService(opts: {
   async function serverAuth(server: McpServer): Promise<McpAuth> {
     if (server.auth !== "organization") return mcpServerAuth(server);
     const token = await opts.organizationBearer?.();
-    if (!token)
-      throw new MissingMcpAuth(`MCP server ${server.id} acts for this workspace's organization, and none is linked`);
+    if (!token) throw new Error(`MCP server ${server.id} acts for this workspace's organization, and none is linked`);
     return { mode: "bearer", token };
   }
 
@@ -349,9 +347,9 @@ export function createMcpToolService(opts: {
 
   async function tokenClient(server: McpServer, principalId?: string, allServers?: McpServer[]): Promise<McpClient> {
     if (server.auth === "oauth-user" && mcpOAuthHostConflict(server, allServers ?? (await opts.servers.list())))
-      throw new MissingMcpAuth(`MCP server ${server.id} has a conflicting OAuth credential host`);
+      throw new Error(`MCP server ${server.id} has a conflicting OAuth credential host`);
     if (!principalId || !server.credentialHost || !opts.userTokens) {
-      throw new MissingMcpAuth(`MCP server ${server.id} requires a connected user account`);
+      throw new Error(`MCP server ${server.id} requires a connected user account`);
     }
     const token = await opts.userTokens.connectorAccessToken(
       server.credentialHost,
@@ -360,7 +358,7 @@ export function createMcpToolService(opts: {
     );
     if (!token) {
       if (server.auth === "oauth-user") throw new SignInRequired(signInMessage(server));
-      throw new MissingMcpAuth(`Connect your account for MCP server ${server.id} before using this tool`);
+      throw new Error(`Connect your account for MCP server ${server.id} before using this tool`);
     }
     return createMcpClient({ url: server.url, auth: { mode: "bearer", token }, fetch: opts.fetch });
   }
@@ -450,7 +448,10 @@ export function createMcpToolService(opts: {
   async function listServer(server: McpServer): Promise<McpListing> {
     if (!shared(server)) return (await discoveryClient(server)).listTools({ headers: headersFor(server, undefined) });
     const entry = await sharedListings.fetch(server.url, { context: server });
-    if (!entry?.listing) throw entry?.error ?? new Error("the shared tool listing expired before the server answered");
+    if (!entry?.listing)
+      throw (
+        entry?.error ?? new McpCallError("the shared tool listing expired before the server answered", { unsent: true })
+      );
     return entry.listing;
   }
 
@@ -497,12 +498,7 @@ export function createMcpToolService(opts: {
       record("list", server.id, `ok tools=${tools.length}`);
     } catch (e) {
       record("list", server.id, `error: ${errMessage(e)}`);
-      if (
-        !(e instanceof MissingMcpAuth) &&
-        !(e instanceof UnattestableActor) &&
-        !(e instanceof TypeError) &&
-        !isDeterministicDiscoveryError(e)
-      ) {
+      if (e instanceof McpCallError && !isDeterministicDiscoveryError(e)) {
         const kept = previous.filter((t) => t.serverId === server.id);
         if (kept.length) return kept;
       }
