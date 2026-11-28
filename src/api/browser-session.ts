@@ -31,11 +31,13 @@ export const API_ALIASES: ReadonlyMap<string, string> = new Map([
   ["GET /api/personas", "/v1/personas"],
   ["GET /api/personas/:id", "/v1/personas/:id"],
   ["GET /api/personas/:id/versions", "/v1/personas/:id/versions"],
+  ["GET /api/personas/:id/slack", "/v1/personas/:id/slack"],
   ["GET /api/skills", "/v1/skills"],
   ["GET /api/skills/:id", "/v1/skills/:id"],
   ["GET /api/memory", "/v1/memory"],
   ["GET /api/spend", "/v1/spend"],
   ["GET /api/files", "/v1/files"],
+  ["GET /api/files/:id", "/v1/files/:id"],
   ["GET /api/webhooks", "/v1/webhooks"],
   ["GET /api/webhooks/:id/events", "/v1/webhooks/:id/events"],
   ["GET /api/user-model-auth/status", "/v1/user-model-auth/status"],
@@ -103,13 +105,20 @@ export const API_ALIASES: ReadonlyMap<string, string> = new Map([
   ["PUT /api/channel-header-pin", "/v1/channel-header-pin"],
   ["POST /api/personas/:id/credentials", "/v1/personas/:id/credentials"],
   ["DELETE /api/personas/:id/credentials/:grantId", "/v1/personas/:id/credentials/:grantId"],
+  ["POST /api/personas/:id/slack/create", "/v1/personas/:id/slack/create"],
+  ["PUT /api/personas/:id/slack", "/v1/personas/:id/slack"],
+  ["DELETE /api/personas/:id/slack", "/v1/personas/:id/slack"],
   ["GET /api/files/by-name/content", "/v1/files/by-name/content"],
   ["GET /api/files/:id/content", "/v1/files/:id/content"],
   ["GET /api/files/:id/content/:name", "/v1/files/:id/content"],
   ["GET /api/playgrounds/:id", "/v1/playgrounds/:id"],
   ["POST /api/turn", "/v1/web/turn"],
+  ["DELETE /api/ephemeral", "/v1/web/ephemeral"],
   ["POST /api/approvals/:requestId", "/v1/web/approvals/:requestId"],
   ["POST /api/runs/:id/signal", "/v1/web/runs/:id/signal"],
+  ["POST /api/desktop/calls/:callId/claim", "/v1/web/desktop/calls/:callId/claim"],
+  ["POST /api/desktop/calls/:callId/result", "/v1/web/desktop/calls/:callId/result"],
+  ["GET /api/desktop/download", "/v1/web/desktop/download"],
   ["GET /api/deliveries/events", "/v1/web/events"],
   ["GET /me", "/v1/web/me"],
   ["POST /api/runs/:id/withdraw", "/v1/runs/:id/withdraw"],
@@ -132,23 +141,26 @@ export const API_ALIASES: ReadonlyMap<string, string> = new Map([
   ["GET /api/contexts/:scope/ambient-policy", "/v1/contexts/:scope/ambient-policy"],
   ["PUT /api/contexts/:scope/ambient-policy", "/v1/contexts/:scope/ambient-policy"],
   ["GET /api/directory/resolve", "/v1/directory/resolve"],
+  ["GET /api/scope-labels", "/v1/scope-labels"],
   ["POST /api/suggested-activities", "/v1/suggested-activities"],
   ["POST /api/suggested-activities/dismiss", "/v1/suggested-activities/dismiss"],
   ["POST /api/connectors/:provider/start", "/v1/connectors/oauth/:provider/start"],
+  ["GET /api/app-return", "/v1/app-return"],
   ["GET /api/keychain/overview", "/v1/keychain/overview"],
   ["POST /api/keychain/grants/:id/revoke", "/v1/keychain/grants/:id/revoke"],
   ["POST /api/keychain/drops", "/v1/keychain/drops"],
   ["DELETE /api/keychain/credentials/:id", "/v1/keychain/credentials/:id"],
-  ["GET /api/deployments", "/v1/deployments"],
-  ["GET /api/deployments/:id", "/v1/deployments/:id"],
-  ["GET /api/deployments/:id/share", "/v1/deployments/:id/share"],
-  ["POST /api/deployments/:id/share", "/v1/deployments/:id/share"],
-  ["POST /api/deployments/:id/display-name", "/v1/deployments/:id/display-name"],
-  ["POST /api/deployments/:id/name", "/v1/deployments/:id/name"],
-  ["POST /api/deployments/:id/embed-ancestors", "/v1/deployments/:id/embed-ancestors"],
-  ["POST /api/deployments/:id/archive", "/v1/deployments/:id/archive"],
-  ["POST /api/deployments/:id/restore", "/v1/deployments/:id/restore"],
+  ["GET /api/apps", "/v1/apps"],
+  ["GET /api/apps/:id", "/v1/apps/:id"],
+  ["GET /api/shares/:type/:id", "/v1/shares/:type/:id"],
+  ["POST /api/shares/:type/:id", "/v1/shares/:type/:id"],
+  ["POST /api/apps/:id/display-name", "/v1/apps/:id/display-name"],
+  ["POST /api/apps/:id/name", "/v1/apps/:id/name"],
+  ["POST /api/apps/:id/embed-ancestors", "/v1/apps/:id/embed-ancestors"],
+  ["POST /api/apps/:id/archive", "/v1/apps/:id/archive"],
+  ["POST /api/apps/:id/restore", "/v1/apps/:id/restore"],
   ["POST /api/webhooks", "/v1/webhooks"],
+  ["POST /api/webhooks/:id/update", "/v1/webhooks/:id/update"],
   ["POST /api/webhooks/:id/disable", "/v1/webhooks/:id/disable"],
   ["POST /api/webhooks/:id/enable", "/v1/webhooks/:id/enable"],
   ["POST /api/blobs", "/v1/web/blobs"],
@@ -255,7 +267,8 @@ function misconfiguration(deps: BrowserLaneDeps): string | null {
 async function isAdmin(deps: ServerDeps, tenant: Tenant | undefined, principalId: string): Promise<boolean> {
   if (!deps.admin || !(await activePrincipal(deps, principalId))) return false;
   if (!tenant) throw new Error("No tenant is bound to this request");
-  return (await deps.admin.adminStatusOf(tenant, { id: principalId, type: "internal" })).isAdmin;
+  const status = await deps.admin.adminStatusOf(tenant, { id: principalId, type: "internal" });
+  return status.isAdmin && status.role !== "owner";
 }
 
 export async function browserIdentity(
@@ -307,7 +320,7 @@ export async function browserIdentity(
   };
 }
 
-export function withBrowserActor(
+export function withRouteActor(
   field: Route["actor"],
   req: IncomingMessage,
   url: URL,

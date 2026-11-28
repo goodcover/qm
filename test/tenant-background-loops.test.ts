@@ -8,13 +8,14 @@ import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts"
 import { createIdentityService } from "../src/identity/identity-service.ts";
 import type { ProcessSandbox } from "../src/sandbox/sandbox.ts";
 import { singleProcessDeps } from "./support/single-process.ts";
-import { createApprovalStore } from "../src/slack/approval-store.ts";
+import { createApprovalStore } from "../src/surfaces/approval-store.ts";
+import { slackApprovalCardRoute } from "../src/slack/approval-cards.ts";
 import { createSkillPackStore, type SkillPack } from "../src/skills/skill-pack-store.ts";
 import { createSkillSyncEngine } from "../src/skills/skill-sync-engine.ts";
 import { createSwarmStore, type SwarmStorage } from "../src/swarms/swarm-store.ts";
 import { createNoopLeaderLease } from "../src/persistence/leader-lease.ts";
 import { currentTenant, withTenant } from "../src/tenants/context.ts";
-import { scopeId, type PendingApprovalRecord, type TurnResult } from "../src/types.ts";
+import { scopeId, type PendingApprovalRecord, type TurnResult, personalScope } from "../src/types.ts";
 import type { Monitor } from "../src/triggers/types.ts";
 import { assertRowsByTenant, describeTwoTenants } from "./support/two-tenants.ts";
 
@@ -101,7 +102,7 @@ describeTwoTenants("monitor, approval, skill and swarm sweeps bind each row's te
       await withTenant(tenant, async () => {
         await processes.register({
           processId: "p-1",
-          scopeId: "personal:U1",
+          scopeId: personalScope("U1"),
           sandboxId: "sandbox-1",
           kind: "background",
           command: "bg: npm run build",
@@ -151,12 +152,16 @@ describeTwoTenants("monitor, approval, skill and swarm sweeps bind each row's te
         } as PendingApprovalRecord),
       );
     const enqueued: Array<[string | undefined, string]> = [];
-    const approvals = createApprovalStore(backing, {
-      enqueue: async (delivery) => {
-        enqueued.push([delivery.destination.commandApprovalId, currentTenant()]);
-        return { id: "d1" } as never;
+    const approvals = createApprovalStore(
+      backing,
+      {
+        enqueue: async (delivery) => {
+          enqueued.push([delivery.destination.commandApprovalId, currentTenant()]);
+          return { id: "d1" } as never;
+        },
       },
-    });
+      { slack: slackApprovalCardRoute },
+    );
     await approvals.deliverPending();
     const [a, b] = db.tenants;
     assert.deepEqual(enqueued.sort(), [
@@ -200,7 +205,7 @@ describeTwoTenants("monitor, approval, skill and swarm sweeps bind each row's te
     const swarm = (id: string, pending: boolean) =>
       ({
         id,
-        scopeId: "personal:U1",
+        scopeId: personalScope("U1"),
         ownerId: "U1",
         participants: [],
         createdAt: 1,

@@ -7,21 +7,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { createServer } from "../src/api/server.ts";
-import { buildApp } from "./support/build-app.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 import { testDatabaseUrl } from "./support/test-database.ts";
 import { browserSessionCookie, browserSessionDeps } from "./support/browser-session.ts";
 import { testTenant as tenant } from "./support/test-tenant.ts";
+import { personalScope } from "../src/types.ts";
 
 const SECRET = "core-signing-secret".repeat(3);
 
 const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "webui-cron-")) }));
 const core = createServer(built.app, {
+  ...testCore(built),
   ...browserSessionDeps,
   replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
   signingSecret: SECRET,
-  scheduler: built.scheduler,
 });
 core.listen(0);
 const coreBase = `http://localhost:${(core.address() as AddressInfo).port}`;
@@ -53,7 +54,7 @@ test("list, rename, archive, disable, enable, run, delete are owner-gated", asyn
     schedule: { everyMs: 3_600_000 },
     owner: "alice",
     createdBy: "alice",
-    ownerScopeId: "personal:alice",
+    ownerScopeId: personalScope("alice"),
   });
   const id = created.id;
 
@@ -136,7 +137,7 @@ test("retained cron runs are private to people who can manage the cron", async (
     schedule: { everyMs: 3_600_000 },
     owner: "run-owner",
     createdBy: "run-owner",
-    ownerScopeId: "personal:run-owner",
+    ownerScopeId: personalScope("run-owner"),
   });
   const firedAt = Date.now();
   for (let i = 0; i < 21; i++)
@@ -157,7 +158,7 @@ test("retained cron runs are private to people who can manage the cron", async (
   assert.equal(huge.status, 400);
   assert.equal((await fetch(`${coreBase}/api/crons/${cron.id}/runs`, asUser("other-user"))).status, 404);
 
-  await built.app.deleteCron(cron.id);
+  await built.app.deleteCron(cron.id, { actorId: cron.owner });
 });
 
 test("list splits owned crons from ones visible through shared scopes, and visibility never grants administration", async () => {
@@ -179,12 +180,14 @@ test("list splits owned crons from ones visible through shared scopes, and visib
       action: "tick",
       owner: "bob",
       createdBy: "bob",
-      ownerScopeId: "personal:bob",
+      ownerScopeId: personalScope("bob"),
       ...extra,
     } as never);
   const publicCron = await mk({ ownerScopeId: "channel:C9" });
   const privateCron = await mk({ ownerScopeId: "channel:P1" });
-  const dmCron = await mk({ destination: { type: "principal", target: "alice", audienceScopeId: "personal:alice" } });
+  const dmCron = await mk({
+    destination: { type: "principal", target: "alice", audienceScopeId: personalScope("alice") },
+  });
   const personalCron = await mk({});
 
   const aliceList = (await (await fetch(`${coreBase}/api/crons`, asUser("alice"))).json()) as {
@@ -220,7 +223,8 @@ test("list splits owned crons from ones visible through shared scopes, and visib
     assert.equal((await attempt).status, 404);
   }
 
-  for (const id of [publicCron.id, privateCron.id, dmCron.id, personalCron.id]) await built.app.deleteCron(id);
+  for (const id of [publicCron.id, privateCron.id, dmCron.id, personalCron.id])
+    await built.app.deleteCron(id, { actorId: "bob" });
 });
 
 test("a channel member sees a teammate's cron read-only via the web until the owner shares write access", async () => {
@@ -258,7 +262,7 @@ test("a channel member sees a teammate's cron read-only via the web until the ow
   await built.app.grant(tenant, {
     ownerScopeId: "channel:PRIV",
     ref: `cron:${privCron.id}`,
-    granteeScopeId: "personal:alice",
+    granteeScopeId: personalScope("alice"),
     permission: "write",
     grantedBy: "bob",
   });
@@ -291,7 +295,7 @@ test("a channel member sees a teammate's cron read-only via the web until the ow
   assert.ok(!bobList.crons.some((c) => c.id === privCron.id), "the former owner no longer lists it as theirs");
   assert.equal(bobList.visible.find((c) => c.id === privCron.id)?.owner, "alice");
 
-  await built.app.deleteCron(privCron.id);
+  await built.app.deleteCron(privCron.id, { actorId: privCron.owner });
 });
 
 test("cron runtime patches pass through the web API, validate, and clear", async () => {
@@ -301,7 +305,7 @@ test("cron runtime patches pass through the web API, validate, and clear", async
     schedule: { everyMs: 60_000 },
     owner: "alice",
     createdBy: "alice",
-    ownerScopeId: "personal:alice",
+    ownerScopeId: personalScope("alice"),
   });
   const runtime = { modelId: "claude-sonnet-5" };
   const patch = (value: unknown) =>
@@ -325,8 +329,8 @@ test("a browser cron edit accepts only the fields the web app edits", async () =
     schedule: { everyMs: 60_000 },
     owner: "alice",
     createdBy: "alice",
-    ownerScopeId: "personal:alice",
-    destination: { type: "principal", target: "alice", audienceScopeId: "personal:alice" },
+    ownerScopeId: personalScope("alice"),
+    destination: { type: "principal", target: "alice", audienceScopeId: personalScope("alice") },
   } as never);
   const patch = (body: unknown) =>
     fetch(`${coreBase}/api/crons/${cron.id}`, asUser("alice", { method: "PATCH", body: JSON.stringify(body) }));
@@ -348,5 +352,5 @@ test("a browser cron edit accepts only the fields the web app edits", async () =
   assert.equal(edited.status, 200);
   assert.deepEqual(((await edited.json()) as CronBody).cron.enabled, false);
   assert.equal((await built.app.getCron(cron.id))!.owner, "alice", "an owner editing their own task stays owner");
-  await built.app.deleteCron(cron.id);
+  await built.app.deleteCron(cron.id, { actorId: cron.owner });
 });

@@ -1,6 +1,7 @@
 import {
   ClientError,
   Render,
+  type SandboxSnapshotKind,
   SandboxEndedError,
   SandboxSnapshotFailedError,
   SandboxSnapshotNotFoundError,
@@ -11,7 +12,6 @@ import { randomUUID } from "node:crypto";
 import { retryOperation, withAbort } from "../util/async.ts";
 import { swallowAs } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
-import { RENDER_SNAPSHOT_RETENTION_MS } from "./render-limits.ts";
 
 export const RENDER_SCRIPT_DIR = "/dev/.qm-run";
 const RENDER_SANDBOX_PLAN = "2c-4g";
@@ -38,6 +38,10 @@ export interface RenderSandboxInfo {
   expiresAtMs: number;
 }
 
+export interface RenderLiveSandbox extends RenderSandboxInfo {
+  egressAllowlist?: string[];
+}
+
 export interface RenderListedSandbox {
   id: string;
   createdAtMs: number;
@@ -48,6 +52,7 @@ interface RenderCreateOptions {
   snapshotId?: string;
   image?: string;
   lifetimeSec: number;
+  egressAllowlist?: string[];
   onCreated?: (sandboxId: string) => Promise<void>;
 }
 
@@ -70,7 +75,7 @@ export interface RenderImage {
 export interface RenderClient {
   create(options: RenderCreateOptions): Promise<RenderSandboxInfo>;
   importImage(source: string, name: string): Promise<RenderImage>;
-  get(sandboxId: string): Promise<RenderSandboxInfo | null>;
+  get(sandboxId: string): Promise<RenderLiveSandbox | null>;
   listLive(name: string): Promise<RenderListedSandbox[]>;
   terminate(sandboxId: string): Promise<void>;
   runScript(
@@ -80,7 +85,7 @@ export interface RenderClient {
   ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   readFileBytes(sandboxId: string, absPath: string): Promise<Uint8Array | null>;
   writeFileBytes(sandboxId: string, absPath: string, data: Uint8Array): Promise<void>;
-  createSnapshot(sandboxId: string, name: string): Promise<RenderSnapshot>;
+  createSnapshot(sandboxId: string, name: string, kind: SandboxSnapshotKind): Promise<RenderSnapshot>;
   getSnapshot(snapshot: RenderSnapshot): Promise<RenderSnapshot>;
   waitSnapshot(snapshot: RenderSnapshot): Promise<RenderSnapshot>;
   deleteSnapshot(snapshot: RenderSnapshot): Promise<void>;
@@ -107,11 +112,17 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderClien
     ...(value.error ? { error: value.error } : {}),
   });
   const isMissing = (error: unknown): boolean => error instanceof ClientError && error.statusCode === 404;
-  const get = async (sandboxId: string): Promise<RenderSandboxInfo | null> => {
+  const get = async (sandboxId: string): Promise<RenderLiveSandbox | null> => {
     try {
-      return normalizeInfo(
-        await retryOperation(() => api.get(sandboxId), "idempotent", { ...sdkErrors, timeoutMs: CONTROL_TIMEOUT_MS }),
-      );
+      const value = await retryOperation(() => api.get(sandboxId), "idempotent", {
+        ...sdkErrors,
+        timeoutMs: CONTROL_TIMEOUT_MS,
+      });
+      const { type, rules } = value.networkPolicy;
+      return {
+        ...normalizeInfo(value),
+        ...(type === "allow-all" ? {} : { egressAllowlist: (rules ?? []).map((rule) => rule.domain.toLowerCase()) }),
+      };
     } catch (error) {
       if (isMissing(error)) return null;
       throw error;
@@ -128,17 +139,7 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderClien
     }
   };
   const exec = (sandboxId: string, command: string, signal: AbortSignal) =>
-    withAbort(async () => {
-      const stream = await api.exec(sandboxId, command, undefined, signal);
-      let stdout = "";
-      let stderr = "";
-      for await (const event of stream) {
-        if (event.type === "exit") return { stdout, stderr, exitCode: event.exit_code };
-        if (event.stream === "stdout") stdout += event.data;
-        else stderr += event.data;
-      }
-      throw new Error(`Render sandbox ${sandboxId}: command stream ended without an exit code`);
-    }, signal);
+    withAbort(() => api.exec(sandboxId, command, undefined, signal).result(), signal);
   const getSnapshot = async (snapshot: RenderSnapshot): Promise<RenderSnapshot> =>
     normalizeSnapshot(
       await retryOperation(
@@ -217,7 +218,7 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderClien
     }
   };
   return {
-    async create({ name, snapshotId, image, lifetimeSec, onCreated }) {
+    async create({ name, snapshotId, image, lifetimeSec, egressAllowlist, onCreated }) {
       let source: { snapshotId: string } | { image: string } | Record<string, never> = {};
       if (snapshotId) source = { snapshotId };
       else if (image) source = { image };
@@ -228,6 +229,9 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderClien
             plan: RENDER_SANDBOX_PLAN,
             timeoutSeconds: lifetimeSec,
             idleTimeoutSeconds: 0,
+            networkPolicy: egressAllowlist
+              ? { type: "allow-list", rules: egressAllowlist.map((domain) => ({ domain })) }
+              : { type: "allow-all" },
             ...label,
             ...source,
           }),
@@ -319,15 +323,15 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderClien
         timeoutMs: TRANSFER_TIMEOUT_MS,
       });
     },
-    async createSnapshot(sandboxId, name) {
+    async createSnapshot(sandboxId, name, kind) {
       return normalizeSnapshot(
         await retryOperation(
           () =>
             api.snapshots.create({
               sandboxId,
-              kind: "filesystem",
+              kind,
               name,
-              expiresAt: new Date(Date.now() + RENDER_SNAPSHOT_RETENTION_MS).toISOString(),
+              ttlSeconds: 0,
             }),
           "refused",
           {

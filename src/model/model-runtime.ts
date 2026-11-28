@@ -402,7 +402,9 @@ export function applyFastSpeed<T>(payload: T, fast: boolean | undefined, api?: s
 export function withRequestHeaders(model: Model<Api>, direct: boolean, fast: boolean, apiKey?: string): Model<Api> {
   const api = String((model as { api?: unknown }).api ?? "").toLowerCase();
   if (api.startsWith("openai") || !direct) return model;
+  const identity = claudeSubscriptionHeaders(apiKey);
   const betas = [...(thinkingBindingApplies(model) ? [THINKING_BINDING_BETA] : []), ...(fast ? [FAST_MODE_BETA] : [])];
+  if (!betas.length) return identity ? { ...model, headers: { ...model.headers, ...identity } } : model;
   const prior = model.headers?.["anthropic-beta"];
   const beta = [
     ...new Set([
@@ -411,8 +413,7 @@ export function withRequestHeaders(model: Model<Api>, direct: boolean, fast: boo
       ...betas,
     ]),
   ].join(",");
-  const headers = { ...claudeSubscriptionHeaders(apiKey), ...(betas.length ? { "anthropic-beta": beta } : {}) };
-  return Object.keys(headers).length ? { ...model, headers: { ...model.headers, ...headers } } : model;
+  return { ...model, headers: { ...model.headers, ...identity, "anthropic-beta": beta } };
 }
 
 export function zeroUsage(): Usage {

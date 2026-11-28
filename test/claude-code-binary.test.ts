@@ -10,7 +10,7 @@ import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { sleep } from "../src/util/async.ts";
-import { completeBrowserRequest } from "../src/model/browser-completion.ts";
+import { completeChatRequest } from "../src/model/chat-completion.ts";
 import { createModelRoutes } from "../src/model/model-route.ts";
 import { resolveModel } from "../src/model/pi-models.ts";
 import {
@@ -393,7 +393,7 @@ test("a structured browser request on the company Claude subscription forces QM'
       call.body.tool_choice
         ? reply(
             String(call.body.model),
-            { type: "tool_use", id: "toolu_browser", name: "mcp__qm__browser_result", input: answer },
+            { type: "tool_use", id: "toolu_browser", name: "mcp__qm__structured_result", input: answer },
             "tool_use",
           )
         : reply(String(call.body.model), { type: "text", text: "I would click the submit button." }, "end_turn"),
@@ -407,7 +407,7 @@ test("a structured browser request on the company Claude subscription forces QM'
     properties: { action: { type: "string" }, selector: { type: "string" } },
     required: ["action"],
   };
-  const completion = await completeBrowserRequest(
+  const completion = await completeChatRequest(
     route,
     {
       model: modelId,
@@ -418,15 +418,16 @@ test("a structured browser request on the company Claude subscription forces QM'
       response_format: { type: "json_schema", json_schema: { name: "browser_step", schema } },
     },
     AbortSignal.timeout(30_000),
+    "browser",
   );
   assert.deepEqual(JSON.parse(completion.choices[0]!.message.content), answer);
   assert.equal(api.captured.length, 1, "one model request and nothing of Claude Code's own");
   const call = api.captured[0]!;
   assert.equal(call.headers.authorization, `Bearer ${TOKEN}`);
-  assert.deepEqual(call.body.tool_choice, { type: "tool", name: "mcp__qm__browser_result" });
+  assert.deepEqual(call.body.tool_choice, { type: "tool", name: "mcp__qm__structured_result" });
   assert.deepEqual(
     call.body.tools?.map((tool) => tool.name),
-    ["mcp__qm__browser_result"],
+    ["mcp__qm__structured_result"],
   );
   assert.deepEqual(call.body.thinking, { type: "disabled" }, "a forced tool choice goes out with thinking off");
   assert.ok(cleanedUp(spawned), "the Claude Code process exited and its directory is gone");

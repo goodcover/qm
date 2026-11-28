@@ -1,9 +1,10 @@
+import type { ScopedConfigStore } from "../resolution/config-store.ts";
 import { personIds } from "../directory/person.ts";
 import { validProjectIcon } from "../projects/project-store.ts";
 import type { FeatureFlagStore } from "../feature-flags.ts";
 import type { TeamStore } from "../teams/teams.ts";
 import type { Keychain } from "../credentials/keychain.ts";
-import { parseScopeId, scopeId, type ScopeId, type Session } from "../types.ts";
+import { actsAsScope, isSharedScope, parseScopeId, scopeId, type ScopeId, type Session } from "../types.ts";
 import type { SessionStore } from "../sessions/session-store.ts";
 import { PERSONA_ROLES, activeHolder, atLeast, type PersonaRole } from "./persona-schema.ts";
 import {
@@ -14,9 +15,10 @@ import {
   type PersonaAccess,
   type PersonaFields,
   type PersonaStore,
+  type PersonaSummary,
   type PersonaVersionPage,
 } from "./persona-store.ts";
-import { ambientTenant } from "../tenants/context.ts";
+import { ambientTenant, type Tenant } from "../tenants/context.ts";
 
 const personaScope = (id: string): ScopeId => scopeId("persona", id);
 
@@ -38,6 +40,7 @@ export interface PersonaForTurn {
   persona: Persona;
   scope: ScopeId;
   pinned?: boolean;
+  routedBy?: string;
 }
 
 export interface PersonaService {
@@ -45,10 +48,11 @@ export interface PersonaService {
   roles(principalId: string): Promise<Map<string, PersonaRole>>;
   role(principalId: string, personaId: string, contextScope?: ScopeId): Promise<PersonaRole | null>;
   list(principalId: string): Promise<PersonaResult<PersonaView[]>>;
+  summaries(tenant: Tenant, principalId: string, contextScope?: ScopeId): Promise<PersonaSummary[]>;
   detail(principalId: string, id: string): Promise<PersonaResult<PersonaDetail>>;
   create(principalId: string, input: unknown): Promise<PersonaResult<PersonaView>>;
   update(principalId: string, id: string, input: unknown): Promise<PersonaResult<PersonaView>>;
-  remove(principalId: string, id: string): Promise<PersonaResult<true>>;
+  remove(principalId: string, id: string, onRevoked: (grantId: string) => void): Promise<PersonaResult<true>>;
   versions(
     principalId: string,
     id: string,
@@ -57,12 +61,20 @@ export interface PersonaService {
   restore(principalId: string, id: string, version: number): Promise<PersonaResult<PersonaView>>;
   setAccess(principalId: string, id: string, access: unknown): Promise<PersonaResult<PersonaAccess[]>>;
   attachCredential(principalId: string, id: string, credentialId: unknown): Promise<PersonaResult<{ grantId: string }>>;
-  detachCredential(principalId: string, id: string, grantId: string): Promise<PersonaResult<true>>;
+  detachCredential(
+    principalId: string,
+    id: string,
+    grantId: string,
+    onRevoked: (grantId: string) => void,
+  ): Promise<PersonaResult<true>>;
   assign(
     principalId: string,
-    session: Pick<Session, "id" | "scopeId">,
+    session: Pick<Session, "id" | "scopeId" | "runtime">,
     personaId: string | null,
-  ): Promise<PersonaResult<PersonaView | null>>;
+  ): Promise<PersonaResult<(PersonaView & { sessionModelId?: string }) | null>>;
+  startOnDefaultModel<S extends Pick<Session, "id" | "runtime">>(session: S, personaId: string): Promise<S>;
+  adopt<S extends Pick<Session, "id" | "runtime">>(session: S, personaId: string): Promise<S>;
+  pinnedIn(scope: ScopeId): Promise<string | null>;
   forTurn(
     personaId: string | undefined,
     actorId: string,
@@ -70,7 +82,10 @@ export interface PersonaService {
   ): Promise<PersonaForTurn | string | null>;
 }
 
-const GRANTEE_KINDS = new Set(["personal", "team", "org", "channel"]);
+const PERSONAS_HINT =
+  "A persona changes your name, icon and instructions. Anyone can give one conversation a persona; an owner can pin one in a channel or group so every conversation there wears it (personas in /v1/apis).";
+
+const GRANTEE_KINDS = new Set(["personal", "team", "org", "channel", "group"]);
 function fieldsFrom(input: unknown, requireName: boolean): PersonaFields | string {
   if (!input || typeof input !== "object") return "expected an object";
   const body = input as Record<string, unknown>;
@@ -84,7 +99,7 @@ function fieldsFrom(input: unknown, requireName: boolean): PersonaFields | strin
   if (requireName && !fields.name) return "name required";
   if (body.icon !== undefined) {
     if (!validProjectIcon(body.icon))
-      return 'icon must be {kind:"emoji",value:<one emoji>}, {kind:"custom",name:<custom emoji name>}, or null';
+      return 'icon must be {kind:"emoji",value:<one emoji>}, {kind:"custom",name:<custom emoji name>}, {kind:"image",url:<https image URL>}, or null';
     fields.icon = body.icon;
   }
   return fields;
@@ -95,20 +110,21 @@ export function createPersonaService(deps: {
   flags: Pick<FeatureFlagStore, "enabled">;
   orgScope: ScopeId;
   teams?: Pick<TeamStore, "forTurn">;
-  sessions: Pick<SessionStore, "setPersona">;
+  sessions: Pick<SessionStore, "setPersona" | "setRuntime">;
   isActive: (principalId: string) => boolean;
   keychain?: Pick<Keychain, "grantsForScope" | "createGrant" | "revokeGrant">;
+  config?: Pick<ScopedConfigStore, "getRuntimeSelectionDurable">;
 }): PersonaService {
   const { store } = deps;
   const enabledFor = (principalId: string) => deps.flags.enabled("personas", scopeId("personal", principalId));
 
-  async function granteeScopes(principalId: string, contextScope?: ScopeId): Promise<ScopeId[]> {
-    const teams = (await deps.teams?.forTurn(ambientTenant(), "", [principalId])) ?? [];
+  async function granteeScopes(principalId: string, contextScope?: ScopeId, tenant?: Tenant): Promise<ScopeId[]> {
+    const teams = (await deps.teams?.forTurn(tenant ?? ambientTenant(), "", [principalId])) ?? [];
     return [
       ...personIds(principalId).map((id) => scopeId("personal", id)),
       deps.orgScope,
       ...teams.map((team) => scopeId("team", team.id)),
-      ...(contextScope && parseScopeId(contextScope).kind === "channel" ? [contextScope] : []),
+      ...(isSharedScope(contextScope) ? [contextScope!] : []),
     ];
   }
 
@@ -130,6 +146,14 @@ export function createPersonaService(deps: {
     return fn(persona, held);
   }
 
+  async function revoke(
+    credentials: { ownerId: string; grantId: string }[],
+    onRevoked: (grantId: string) => void,
+  ): Promise<void> {
+    for (const { ownerId, grantId } of credentials)
+      if (await deps.keychain?.revokeGrant(ownerId, grantId)) onRevoked(grantId);
+  }
+
   async function credentialsOf(id: string) {
     const grants = (await deps.keychain?.grantsForScope(personaScope(id), { includePersonGrants: true })) ?? [];
     return grants.map(({ grant, credential }) => ({
@@ -139,6 +163,22 @@ export function createPersonaService(deps: {
     }));
   }
 
+  async function startOnDefaultModel<S extends Pick<Session, "id" | "runtime">>(
+    session: S,
+    personaId: string,
+  ): Promise<S> {
+    if (session.runtime) return session;
+    const modelId = (await deps.config?.getRuntimeSelectionDurable(personaScope(personaId)))?.modelId;
+    if (!modelId) return session;
+    await deps.sessions.setRuntime(session.id, { modelId });
+    return { ...session, runtime: { modelId } };
+  }
+
+  async function adopt<S extends Pick<Session, "id" | "runtime">>(session: S, personaId: string): Promise<S> {
+    await deps.sessions.setPersona(session.id, personaId);
+    return startOnDefaultModel(session, personaId);
+  }
+
   return {
     enabledFor,
     role,
@@ -146,6 +186,13 @@ export function createPersonaService(deps: {
     async list(principalId) {
       if (!(await enabledFor(principalId))) return { status: "disabled" };
       return { status: "ok", value: await store.listFor(await granteeScopes(principalId)) };
+    },
+    async summaries(tenant, principalId, contextScope) {
+      const [enabled, grantees] = await Promise.all([
+        enabledFor(principalId),
+        granteeScopes(principalId, contextScope, tenant),
+      ]);
+      return enabled ? store.summariesFor(tenant, grantees) : [];
     },
     detail(principalId, id) {
       return guarded<PersonaDetail>(principalId, id, "read", async (persona, held) => {
@@ -198,10 +245,9 @@ export function createPersonaService(deps: {
         return restored ? { status: "ok", value: { ...restored, role: held } } : { status: "not_found" };
       });
     },
-    remove(principalId, id) {
+    remove(principalId, id, onRevoked) {
       return guarded<true>(principalId, id, "owner", async () => {
-        for (const credential of await credentialsOf(id))
-          await deps.keychain?.revokeGrant(credential.ownerId, credential.grantId);
+        await revoke(await credentialsOf(id), onRevoked);
         return (await store.remove(id)) ? { status: "ok", value: true } : { status: "not_found" };
       });
     },
@@ -214,15 +260,18 @@ export function createPersonaService(deps: {
           const target = typeof e.scopeId === "string" ? e.scopeId.trim() : "";
           const kind = parseScopeId(target).kind;
           if (!kind || !GRANTEE_KINDS.has(kind) || !parseScopeId(target).ref)
-            return { status: "invalid", message: `scopeId must be personal:, team:, org: or channel: (got ${target})` };
+            return {
+              status: "invalid",
+              message: `scopeId must be personal:, team:, org:, channel: or group: (got ${target})`,
+            };
           if (!PERSONA_ROLES.includes(e.role as PersonaRole))
             return { status: "invalid", message: "role must be owner, write or read" };
-          if (kind === "channel" && e.role !== "read")
-            return { status: "invalid", message: "a Slack channel can only be given read access" };
+          if (isSharedScope(target) && e.role !== "read")
+            return { status: "invalid", message: "a channel or group can only be given read access" };
           if (e.pinned !== undefined && typeof e.pinned !== "boolean")
             return { status: "invalid", message: "pinned must be a boolean" };
-          if (e.pinned && kind !== "channel")
-            return { status: "invalid", message: "only a Slack channel can be pinned" };
+          if (e.pinned && !isSharedScope(target))
+            return { status: "invalid", message: "only a channel or group can be pinned" };
           entries.push({ scopeId: target, role: e.role as PersonaRole, ...(e.pinned ? { pinned: true } : {}) });
         }
         if (new Set(entries.map((entry) => entry.scopeId)).size !== entries.length)
@@ -256,11 +305,11 @@ export function createPersonaService(deps: {
         return { status: "ok", value: { grantId: grant.id } };
       });
     },
-    detachCredential(principalId, id, grantId) {
+    detachCredential(principalId, id, grantId, onRevoked) {
       return guarded<true>(principalId, id, "owner", async () => {
         const credential = (await credentialsOf(id)).find((c) => c.grantId === grantId);
         if (!credential) return { status: "not_found" };
-        await deps.keychain?.revokeGrant(credential.ownerId, grantId);
+        await revoke([credential], onRevoked);
         return { status: "ok", value: true };
       });
     },
@@ -273,38 +322,73 @@ export function createPersonaService(deps: {
       const persona = await store.get(personaId);
       const held = persona ? await role(principalId, personaId, session.scopeId) : null;
       if (!persona || !held) return { status: "not_found" };
-      await deps.sessions.setPersona(session.id, personaId);
-      return { status: "ok", value: { ...persona, role: held } };
+      const { runtime } = await adopt(session, personaId);
+      return {
+        status: "ok",
+        value: { ...persona, role: held, ...(runtime ? { sessionModelId: runtime.modelId } : {}) },
+      };
     },
+    startOnDefaultModel,
+    adopt,
+    pinnedIn: (scope) => store.pinnedIn(scope),
     async forTurn(personaId, actorId, contextScope) {
-      let pinned = false;
-      if (!personaId && parseScopeId(contextScope).kind === "channel" && (await enabledFor(actorId))) {
-        personaId = (await store.pinnedIn(contextScope)) ?? undefined;
-        pinned = Boolean(personaId);
-      }
-      if (!personaId) return null;
-      if (!(await enabledFor(actorId)))
-        return "Personas are turned off for this person, so this turn runs without one.";
+      const own = personaId !== undefined && actsAsScope(actorId, personaScope(personaId));
+      if (!own && !(await enabledFor(actorId)))
+        return personaId ? "Personas are turned off for this person, so this turn runs without one." : null;
+      const pinnedHere = isSharedScope(contextScope) ? ((await store.pinnedIn(contextScope)) ?? undefined) : undefined;
+      personaId ??= pinnedHere;
+      const pinned = personaId !== undefined && personaId === pinnedHere;
+      if (!personaId) return PERSONAS_HINT;
       const persona = await store.get(personaId);
       if (!persona) return "This conversation's persona was deleted, so this turn runs without one.";
-      const held = await role(actorId, personaId, contextScope);
-      if (!held)
+      if (!own && !(await role(actorId, personaId, contextScope)))
         return `This conversation uses the persona "${persona.name}", but the person who sent this message has no access to it, so this turn runs without it.`;
       return { persona, scope: personaScope(personaId), ...(pinned ? { pinned: true } : {}) };
     },
   };
 }
 
-export function personaPrompt({ persona, scope, pinned }: PersonaForTurn): string {
+export function personaPrompt({ persona, scope, pinned }: PersonaForTurn, sharesNotebook: boolean): string {
   const lines = [
     `## Persona: ${persona.name}`,
     `You are acting as the persona "${persona.name}" (${scope}). Its skills, notes and credentials come from that scope; who is in the room and where your writes land still come from this conversation. Organization instructions take precedence over the persona's.`,
   ];
   if (pinned)
     lines.push(
-      `This channel pinned ${persona.name}. An owner can unpin it on the persona page; one conversation can pick another persona.`,
+      `This channel or group pinned ${persona.name}. An owner can unpin it on the persona page; one conversation can pick another persona.`,
+    );
+  if (sharesNotebook)
+    lines.push(
+      `Memory is the exception to where writes land: what you save here goes to ${persona.name}'s notebook, which every conversation using ${persona.name} reads.`,
     );
   if (persona.description.trim()) lines.push(`Purpose: ${persona.description.trim()}`);
   if (persona.instructions.trim()) lines.push("", persona.instructions.trim());
   return lines.join("\n");
+}
+
+export async function routedPersonaTurn(
+  personas: Pick<PersonaService, "forTurn">,
+  routed: { persona?: string; ruleId: string } | undefined,
+  personaId: string | undefined,
+  actorId: string,
+  contextScope: ScopeId,
+): Promise<{ turn: PersonaForTurn | string | null; note?: string }> {
+  const current = await personas.forTurn(personaId, actorId, contextScope);
+  const currentId = current && typeof current === "object" ? current.persona.id : personaId;
+  if (!routed?.persona || routed.persona === currentId) return { turn: current };
+  if (current && typeof current === "object" && (current.pinned || actsAsScope(actorId, current.scope)))
+    return {
+      turn: current,
+      note: `The decision rule ${routed.ruleId} picked the persona ${routed.persona} for this message, but this conversation already wears ${current.persona.name}${current.pinned ? ", pinned here," : ""} which takes precedence. PUT /v1/sessions/:id/persona switches to another persona.`,
+    };
+  const picked = await personas.forTurn(routed.persona, actorId, contextScope);
+  if (picked && typeof picked === "object")
+    return {
+      turn: { ...picked, routedBy: routed.ruleId },
+      note: `The decision rule ${routed.ruleId} routed this conversation to the persona ${picked.persona.name} from this message, and the conversation keeps it. PUT /v1/sessions/:id/persona switches to another persona, or null drops it.`,
+    };
+  return {
+    turn: current,
+    note: `The decision rule ${routed.ruleId} picked the persona ${routed.persona} for this message, but the sender can't use it here, so the conversation's persona is unchanged. A persona owner can share it with them, or an org admin can change ${routed.ruleId} in Settings → Decision rules.`,
+  };
 }

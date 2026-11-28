@@ -26,7 +26,7 @@
 
 **Context.** Primarily, this is system prompt, memory, guidance, and skills. Current model rule following is weak and prone to fail. System prompt is used for general orientation of the agent to the QM harness environment, not strict instructions or checks – these belong _locally_ – closer in context-distance to where the agent’s attention actually is. By default, memory is an append-only per-scope notebook recalled with vector search matching on every turn. Given that org memory is an unsolved problem, we allow hooks for swappable implementations of this. Guidance is intended for a per-scope's standing orders; and skills are implemented typically.
 
-**Background work.** Crons, loops, and webhooks run with their owner's permissions: the owner typed the standing instructions, so a fire carries the same authority a turn they typed would. What a fire lacks is a person at the keyboard, and that is the only distinction the platform keeps (approval prompts, interactive UI, registering new webhooks, changing the org through the admin API). Whoever rewrites a shared cron's task becomes its owner, only its owner can change a webhook's task, and a task an automated turn wrote runs without its owner's authority until the owner rewrites it, so the words that carry a person's authority are always that person's own. Prompt-injection exposure is handled where the content enters — screening, egress policy, audience rules — not by withholding the owner's authority from the clock.
+**Background work.** Every turn acts with the authority of the person whose instructions it carries, whether they typed it or it comes from a cron, loop or webhook fire, a subagent or a background job. Where a step needs a person's sign-off (an approval-gated tool, changing the org through the admin API, registering a webhook), the platform raises an approval card to that person wherever they will see it, and approving the card runs that exact step. Whoever rewrites a shared cron's task becomes its owner, and only its owner can change a webhook's task, so the words that carry a person's authority are always that person's own. Audience (who will see a turn's output) narrows that authority once, where the turn's token is minted: a turn whose audience includes anyone external carries no person's authority, so a check for person authority needs no separate audience check. Prompt-injection exposure is handled where the content enters (screening, egress policy, audience rules).
 
 **Surfaces.** There is one source of truth, which are the tokens sent to the model provider’s GPUs for inference. Everything else is a projection of that: Slack and the web UI read the same sessions and present them the way each host expects.
 
@@ -35,12 +35,6 @@
 ## Wall of shame
 
 Patterns from this repo's history, with the PRs that introduced or removed them. Lenses marked _always reviewed_ get a reviewer on every PR; triage cannot mark them not relevant. Lenses marked _checked by CI_ are computed from the diff and get no reviewer.
-
-**Findings decide the verdict.** A reviewer takes one lens. Read it and its examples, then the PR's whole diff and the code it touches. A finding is a problem under that lens that the PR introduces or makes worse, confirmed in the code: where it is in the PR and the evidence (for Duplication and Hand-rolling, the existing owner). Any finding means **request changes**; none means **accept**. That a problem is small, could wait for a later PR, or matches existing code is no reason to accept it; tolerating it is a maintainer's call, not the reviewer's. Notes are only for what you could not confirm; they decide nothing. Return the verdict, the findings and notes, a score out of 100 (higher is better; informational), and 1–2 sentences of assessment.
-
-A finding ends one of three ways: it is fixed and a fresh reviewer of the new diff does not raise it, a judge drops it, or a maintainer waives the lens. A judge is a fresh agent given only the finding as the reviewer wrote it, the PR's whole diff and the repository, and the PR description as it stood when the finding was raised. It drops a finding only when the finding is wrong about the code, is not an instance of the lens, predates the PR and is not made worse by it, or cannot be fixed without losing the behavior the PR is for. How the PR builds that behavior is not its purpose. Each finding is judged once; the ruling stands if the finding is raised again. A lens is accepted once none of its findings stands.
-
-A finding names a problem; how to fix it is the author's call. If findings pull in opposite directions, or review passes three rounds, stop and bring what still stands to the maintainer.
 
 ### Overengineering (always reviewed, 6 examples)
 
@@ -85,7 +79,7 @@ Giving the same behavior or fact multiple independent implementations or sources
 - **[qm#993](https://github.com/yc-software/qm/pull/993)** (2026-09-08): Chat search queried both the dedicated search index and legacy entry history for every visible conversation, causing timeouts. _Status:_ wound back in [qm#993](https://github.com/yc-software/qm/pull/993).
 - **[qm#488](https://github.com/yc-software/qm/pull/488)** (2026-08-13): Web-UI /api router had ~50 hand-copied body-parse/relay/path-decode fragments that drifted (some returned 400 instead of 413). _Status:_ wound back in [qm#488](https://github.com/yc-software/qm/pull/488).
 
-### Hand-rolling (always reviewed, 5 examples)
+### Hand-rolling (always reviewed, reviewed on Sonnet, 5 examples)
 
 Reimplementing a capability that an existing SDK, library, or supported API already provides. Custom protocols and plumbing make us own edge cases that the maintained integration already handles; use that integration when it meets the requirements.
 
@@ -95,7 +89,7 @@ Reimplementing a capability that an existing SDK, library, or supported API alre
 - **[qm#1419](https://github.com/yc-software/qm/pull/1419)** (2026-09-22): Sprites backend used raw REST fetches; moved to Sprites SDK 0.2.3 (WebSocket exec, filesystem APIs, checkpoints); sibling PRs #1420-#1422 aligned Modal/E2B/Smolmachines with provider docs. _Status:_ wound back in [qm#1419](https://github.com/yc-software/qm/pull/1419).
 - **[qm#1407](https://github.com/yc-software/qm/pull/1407)** (2026-09-22): Internal Fly transports piped data through `fly ssh console` (broke on Windows PTY); replaced with Machines exec API stdin. _Status:_ wound back in [qm#1407](https://github.com/yc-software/qm/pull/1407).
 
-### Non-durability (always reviewed, 5 examples)
+### Non-durability (always reviewed, reviewed on Sonnet, 5 examples)
 
 This is a distributed system that needs work to endure through deploys and crashes without hiccups. A common agent mistake has been to store data in process memory. Postgres is effectively the core's filesystem -- think of core memory as a cache at best.
 
@@ -153,7 +147,7 @@ QM is for organizations in general. YC's usage guides development but architectu
 - **[qm#1008](https://github.com/yc-software/qm/pull/1008)** (2026-09-09): A 29-file 'software factory' loop (Linear auto-triage, forge ship contract) built for YC's own workflow was ported into public src/loops/factory before it had ever run end to end. _Status:_ wound back in [qm#1026](https://github.com/yc-software/qm/pull/1026).
 - **[qm#530](https://github.com/yc-software/qm/pull/530)** (2026-08-15): Assistant and org names were fixed across prompts, manifests, auth and UI; made deployment-configurable with neutral defaults. _Status:_ wound back in [qm#530](https://github.com/yc-software/qm/pull/530).
 
-### Regex (3 examples)
+### Regex (reviewed on Sonnet, 3 examples)
 
 Some people, when confronted with a _**problem**_, think “I know, I'll use _**regular expressions**_.” Now they have _**two problems**_.
 
@@ -170,7 +164,7 @@ Publishing organization-specific information in the public repository through co
 - **[qm#1315](https://github.com/yc-software/qm/pull/1315)** (2026-09-16): The generic web UI onboarding says 'the agent harness we use to run YC' and 'your YC partner in a box', and the welcome ideas cite 'YC Deal' and 'the YC investor database'.
 - **[qm#1504](https://github.com/yc-software/qm/pull/1504)** (2026-09-22): Public docs/test fixtures had org-specific rollout guidance and identity examples plus 92 tracked screenshots (8.1 MB); scrubbed and AGENTS.md now bans committed screenshots. _Status:_ wound back in [qm#1504](https://github.com/yc-software/qm/pull/1504) (partially; YC welcome copy remains).
 
-### Discarded error evidence (3 examples)
+### Discarded error evidence (reviewed on Sonnet, 3 examples)
 
 Replacing or swallowing a failure so the evidence needed to diagnose it disappears.
 
@@ -216,7 +210,7 @@ A PR's net test lines (added minus removed) must not exceed the source lines it 
 
 ### Prod-like QA (2 examples)
 
-QA every behavior change in a prod-like setting on the real system it touches before merge. Mocks and unit tests don't count; a missing credential is a blocker to solve or report, not a reason to merge. "The real system" means the provider and path production uses, not a convenient local stand-in; a production path the reviewer can name as untested is a reason to request changes, not a footnote to an accept.
+QA every behavior change in a prod-like setting on the real system it touches before merge. Mocks and unit tests don't count; a missing credential is a blocker to solve or report, not a reason to merge. "The real system" means the provider and path production uses, not a convenient local stand-in; a production path the reviewer can name as untested is a reason to request changes, not a footnote to an accept. A digital twin such as the Arga Slack twin is a stand-in, not the real system: Slack-facing behavior needs a run in a real development Slack workspace, and a twin run alone does not satisfy this lens.
 
 - **Shipped changes for a provider without testing on that provider** (2026-10-12): [qm#2226](https://github.com/yc-software/qm/pull/2226) changed how the Fly deploy provider starts and supervises apps, and merged with only mocked unit tests for Fly. The agent had no working Fly token and shipped anyway.
 - **QA on a local provider for a change that ships on another** (2026-11-05): [qm#3137](https://github.com/yc-software/qm/pull/3137) added WebSocket upgrades to the app gateway. Its live QA ran a Vite dev server on the local Docker deploy provider, while published apps in production run on AWS microVMs, which core dials over TLS with proxy-auth headers. A separate probe exercised the AWS ingress directly, bypassing core. The Prod-like QA reviewer, given the author's summary rather than the raw evidence, named the untested AWS dial as a gap and accepted anyway. _Status:_ overridden to Request changes; the PR was then QA'd on a real AWS microVM and the lens accepted.

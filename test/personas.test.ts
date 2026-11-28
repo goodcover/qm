@@ -5,9 +5,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp } from "./support/build-app.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
-import { scopeId, type TurnRequest } from "../src/types.ts";
+import { scopeActor, scopeId, type TurnRequest } from "../src/types.ts";
 import { credentialHandle } from "../src/credentials/keychain.ts";
 import type { PersonaResult } from "../src/personas/persona-service.ts";
 import { orgId } from "../src/config.ts";
@@ -16,23 +16,27 @@ import { createPostgresUserStore } from "../src/identity/user-store.ts";
 import { testMigratedDatabaseUrl } from "./support/test-database.ts";
 import type { AddressInfo } from "node:net";
 import { createInsecureTestServer } from "../src/api/server.ts";
-import { verifyCapabilityToken } from "../src/auth/capability-token.ts";
+import { CAPABILITY_TTL_MS, mintCapabilityToken, verifyCapabilityToken } from "../src/auth/capability-token.ts";
 import { TEST_CAPABILITY_SECRET } from "./support/test-config.ts";
+import { liveRunClaims, liveRunStore } from "./support/live-run.ts";
 import type { ProvisionOptions } from "../src/sandbox/sandbox.ts";
 import { runNowSettled } from "./support/settle.ts";
+import type { DecisionBackend, DecisionRule } from "../src/decisions/decisions.ts";
+import { testTenant } from "./support/test-tenant.ts";
 import { resolveCapabilityDestination } from "../src/api/capability-destination.ts";
 
 const ALICE = "U_ALICE";
 const BOB = "U_BOB";
 const CAROL = "U_CAROL";
 
-function setup() {
+function setup(overrides: Parameters<typeof buildApp>[1] = {}) {
   const built = buildApp(
     testConfig({
       dataDir: mkdtempSync(join(tmpdir(), "personas-")),
       signingSecret: "test-secret",
       apiBaseUrl: "https://core.example.com",
     }),
+    overrides,
   );
   const personas = built.app.personas!;
   const enable = (who: string) => built.featureFlags.setEnabled("personas", scopeId("personal", who), true, "admin");
@@ -48,7 +52,9 @@ function setup() {
     const session = await built.sessions.get(result.sessionId!);
     return { reply: result.reply ?? "", sessionId: result.sessionId!, scopeId: session!.scopeId };
   };
-  return { built, personas, enable, sysprompt };
+  const say = async (who: string, conversation: TurnRequest["conversation"], text: string) =>
+    (await built.app.turn({ surface: "test", actor: { externalId: who }, conversation, text })).reply ?? "";
+  return { built, personas, enable, sysprompt, say };
 }
 
 function ok<T>(result: PersonaResult<T>): T {
@@ -93,7 +99,7 @@ test("readers chat, writers edit, only owners share, and the last owner cannot b
     "edited by a writer",
   );
   assert.equal((await personas.setAccess(BOB, ada.id, [])).status, "forbidden");
-  assert.equal((await personas.remove(BOB, ada.id)).status, "forbidden");
+  assert.equal((await personas.remove(BOB, ada.id, () => {})).status, "forbidden");
 
   const lastOwner = await personas.setAccess(ALICE, ada.id, [{ scopeId: scopeId("personal", BOB), role: "write" }]);
   assert.equal(lastOwner.status, "invalid");
@@ -101,7 +107,7 @@ test("readers chat, writers edit, only owners share, and the last owner cannot b
 
   assert.equal(await built.app.managesScope(BOB, scopeId("persona", ada.id)), true);
   assert.equal(await built.app.managesScope(CAROL, scopeId("persona", ada.id)), false);
-  ok(await personas.remove(ALICE, ada.id));
+  ok(await personas.remove(ALICE, ada.id, () => {}));
   assert.deepEqual(ok(await personas.list(ALICE)), []);
 });
 
@@ -173,7 +179,7 @@ test("a persona conversation stays private to the people in it, even from the pe
   );
   const bobChat = await sysprompt(BOB, { kind: "dm", threadRef: "dm:U_BOB:with-ada" });
   ok(await personas.assign(BOB, (await built.sessions.get(bobChat.sessionId))!, ada.id));
-  assert.equal(await built.app.getSessionForViewer(bobChat.sessionId, ALICE), null);
+  assert.equal(await built.app.getSessionForViewer(bobChat.sessionId, { actorId: ALICE }), null);
   const aliceList = await built.app.listSessionPage(ALICE, { limit: 50, status: "active" });
   assert.ok(!aliceList.sessions.some((session) => session.id === bobChat.sessionId));
   const bobList = await built.app.listSessionPage(BOB, { limit: 50, status: "active" });
@@ -199,13 +205,15 @@ test("skills written into a persona show for everyone with a role on it, and nob
   });
   assert.equal(skill?.scopeId, scopeId("persona", ada.id));
   const sees = async (who: string) =>
-    (await built.app.listVisibleSkills(who)).some((row) => row.skill?.id === skill!.id);
+    (await built.app.listVisibleSkills(who, false)).some((row) => row.skill?.id === skill!.id);
   assert.equal(await sees(ALICE), true);
   assert.equal(await sees(BOB), true);
   assert.equal(await sees(CAROL), false);
+  await built.app.updateOwnedSkill(skill!.id, ALICE, { body: "Check tests last." }, { personAuthority: true });
+  assert.equal(await sees(BOB), true);
 });
 
-test("a persona's page lists crons from conversations with it, only to people who can see them", async () => {
+test("a persona's page lists its skills and the crons from conversations with it or channels it is pinned in, to people who can see them", async () => {
   const { built, personas, enable, sysprompt } = setup();
   for (const who of [ALICE, BOB]) await enable(who);
   const ada = ok(await personas.create(ALICE, { name: "Ada" }));
@@ -213,15 +221,16 @@ test("a persona's page lists crons from conversations with it, only to people wh
     await personas.setAccess(ALICE, ada.id, [
       { scopeId: scopeId("personal", ALICE), role: "owner" },
       { scopeId: scopeId("personal", BOB), role: "read" },
+      { scopeId: scopeId("channel", "C_ADA_PIN"), role: "read", pinned: true },
     ]),
   );
   const withAda = await sysprompt(ALICE, { kind: "dm", threadRef: "dm:U_ALICE:with-ada" });
   ok(await personas.assign(ALICE, (await built.sessions.get(withAda.sessionId))!, ada.id));
   const plain = await sysprompt(ALICE, { kind: "dm", threadRef: "dm:U_ALICE:plain" });
-  const cron = (title: string, sessionId: string) =>
+  const cron = (title: string, sessionId: string, ownerScopeId = scopeId("personal", ALICE)) =>
     built.sessions.get(sessionId).then((session) =>
       built.app.createCron({
-        ownerScopeId: scopeId("personal", ALICE),
+        ownerScopeId,
         owner: ALICE,
         createdBy: ALICE,
         title,
@@ -232,17 +241,22 @@ test("a persona's page lists crons from conversations with it, only to people wh
     );
   await cron("Ada digest", withAda.sessionId);
   await cron("Unrelated", plain.sessionId);
-  const server = createInsecureTestServer(built.app, { sessions: built.sessions });
+  await cron("Pinned channel check", plain.sessionId, scopeId("channel", "C_ADA_PIN"));
+  const notes = { name: "notes", description: "d", body: "b" };
+  await built.app.createOwnedSkill({ principalId: BOB, homeScope: scopeId("personal", BOB), ...notes });
+  await built.app.createOwnedSkill({ principalId: ALICE, homeScope: scopeId("persona", ada.id), ...notes });
+  const server = createInsecureTestServer(built.app, testCore(built));
   server.listen(0);
   try {
     const base = `http://localhost:${(server.address() as AddressInfo).port}`;
     const cronsFor = async (who: string) => {
       const r = await fetch(`${base}/v1/personas/${ada.id}?principalId=${who}`);
-      const body = (await r.json()) as { persona: { crons: Array<{ title: string; enabled: boolean }> } };
-      return body.persona.crons.map((c) => [c.title, c.enabled]);
+      const { persona } = (await r.json()) as { persona: { crons: { title: string }[]; skills: { id: string }[] } };
+      const opens = await Promise.all(persona.skills.map((s) => fetch(`${base}/v1/skills/${s.id}?principalId=${who}`)));
+      return [...persona.crons.map((c) => c.title).sort(), ...opens.map((o) => o.status)];
     };
-    assert.deepEqual(await cronsFor(ALICE), [["Ada digest", true]]);
-    assert.deepEqual(await cronsFor(BOB), []);
+    assert.deepEqual(await cronsFor(ALICE), ["Ada digest", "Pinned channel check", 200]);
+    assert.deepEqual(await cronsFor(BOB), [200]);
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
   }
@@ -276,7 +290,7 @@ test("credentials attached by an owner reach every turn that uses the persona, a
   ok(await personas.assign(BOB, (await built.sessions.get(opened.sessionId))!, ada.id));
   assert.ok((await sysprompt(BOB, dm)).reply.includes(handle));
 
-  ok(await personas.remove(ALICE, ada.id));
+  ok(await personas.remove(ALICE, ada.id, () => {}));
   assert.ok(!(await sysprompt(BOB, dm)).reply.includes(handle));
 });
 
@@ -375,7 +389,7 @@ test("the versions API pages who and when, with content on request", async () =>
   await enable(ALICE);
   const ada = ok(await personas.create(ALICE, { name: "Ada", instructions: "one" }));
   for (const text of ["two", "three"]) ok(await personas.update(ALICE, ada.id, { instructions: text }));
-  const server = createInsecureTestServer(built.app, { sessions: built.sessions });
+  const server = createInsecureTestServer(built.app, testCore(built));
   server.listen(0);
   try {
     const base = `http://localhost:${(server.address() as AddressInfo).port}/v1/personas/${ada.id}/versions`;
@@ -499,7 +513,7 @@ test("what a persona conversation posts carries the persona, so Slack can name i
 });
 
 test("a persona pinned in a channel is worn by every conversation there until it's unpinned", async () => {
-  const { personas, enable, sysprompt } = setup();
+  const { built, personas, enable, sysprompt } = setup();
   for (const who of [ALICE, CAROL]) await enable(who);
   const ada = ok(await personas.create(ALICE, { name: "Ada", icon: { kind: "emoji", value: "🎨" } }));
   const bea = ok(await personas.create(ALICE, { name: "Bea" }));
@@ -507,7 +521,7 @@ test("a persona pinned in a channel is worn by every conversation there until it
   const channel = { scopeId: "channel:C_PIN", role: "read" as const };
   const thread = (n: number) => ({ kind: "channel" as const, channelRef: "C_PIN", threadRef: `channel:C_PIN:t${n}` });
 
-  assert.equal((await sysprompt(CAROL, thread(1))).reply.includes("## Persona"), false);
+  assert.equal((await sysprompt(CAROL, thread(1))).reply.includes("## Persona:"), false);
   assert.equal(
     (await personas.setAccess(ALICE, ada.id, [{ ...owner, pinned: true }])).status,
     "invalid",
@@ -519,7 +533,14 @@ test("a persona pinned in a channel is worn by every conversation there until it
     true,
   );
 
-  assert.match((await sysprompt(CAROL, thread(2))).reply, /## Persona: Ada/);
+  const pinnedTurn = await sysprompt(CAROL, thread(2));
+  assert.match(pinnedTurn.reply, /## Persona: Ada/);
+  const replies = (await built.sessions.getItems(pinnedTurn.sessionId)).filter((i) => i.kind === "AgentMessage");
+  assert.deepEqual(
+    replies.map((i) => i.body.personaId),
+    [ada.id],
+    "the reply records the persona that wore it",
+  );
 
   const second = await personas.setAccess(ALICE, bea.id, [owner, { ...channel, pinned: true }]);
   assert.equal(second.status, "invalid");
@@ -527,7 +548,231 @@ test("a persona pinned in a channel is worn by every conversation there until it
   ok(await personas.setAccess(ALICE, bea.id, [owner, channel]));
 
   ok(await personas.setAccess(ALICE, ada.id, [owner, channel]));
-  assert.equal((await sysprompt(CAROL, thread(3))).reply.includes("## Persona"), false, "unpinned");
+  assert.equal((await sysprompt(CAROL, thread(3))).reply.includes("## Persona:"), false, "unpinned");
   ok(await personas.setAccess(ALICE, bea.id, [owner, { ...channel, pinned: true }]));
   assert.match((await sysprompt(CAROL, thread(4))).reply, /## Persona: Bea/);
+
+  ok(await personas.setAccess(ALICE, ada.id, [owner, { scopeId: "group:G_PIN", role: "read", pinned: true }]));
+  const group = { kind: "group" as const, channelRef: "G_PIN", threadRef: "grp:G_PIN:t1" };
+  assert.match((await sysprompt(CAROL, group)).reply, /## Persona: Ada/);
+});
+
+test("rooms that pin a persona share its notebook, read by every conversation that uses the persona", async () => {
+  const { built, personas, enable, sysprompt, say } = setup();
+  for (const who of [ALICE, BOB]) await enable(who);
+  const ada = ok(await personas.create(ALICE, { name: "Ada" }));
+  const pin = (id: string) => ({ scopeId: scopeId("channel", id), role: "read" as const, pinned: true });
+  const owner = { scopeId: scopeId("personal", ALICE), role: "owner" as const };
+  ok(await personas.setAccess(ALICE, ada.id, [owner, pin("C_ONE"), pin("C_TWO")]));
+  const publishMembers = [ALICE, BOB].map((externalId) => ({ externalId }));
+  const room = (id: string) => ({
+    kind: "channel" as const,
+    channelRef: id,
+    threadRef: `channel:${id}:t1`,
+    publishMembers,
+  });
+  const dm = (who: string) => ({ kind: "dm" as const, threadRef: `dm:${who}:notes` });
+  await built.memory.capture(scopeId("channel", "C_ONE"), ["The room met on Mondays."], Date.now());
+  assert.equal(await say(ALICE, room("C_ONE"), "!memorysearch Mondays"), "");
+  assert.equal(await say(ALICE, room("C_ONE"), "!memoryremember The launch moved to March 3."), "remembered 1");
+  assert.doesNotMatch(await built.memory.read(scopeId("channel", "C_ONE")), /March 3/);
+  assert.match(await say(BOB, room("C_TWO"), "!memorysearch launch moved"), /March 3/);
+  assert.equal(await say(BOB, dm(BOB), "!memorysearch launch moved"), "");
+  ok(await personas.assign(ALICE, (await built.sessions.get((await sysprompt(ALICE, dm(ALICE))).sessionId))!, ada.id));
+  assert.match(await say(ALICE, dm(ALICE), "!memorysearch launch moved"), /March 3/);
+  assert.equal(await say(ALICE, dm(ALICE), "!memoryremember Alice likes short replies."), "remembered 1");
+  assert.doesNotMatch(await built.memory.read(scopeId("persona", ada.id)), /short replies/);
+  const home = scopeId("personal", scopeActor(scopeId("persona", ada.id)));
+  let tidyTurn: ProvisionOptions | undefined;
+  const provision = built.sandbox.provision.bind(built.sandbox);
+  built.sandbox.provision = (owner, opts) => provision(owner, (tidyTurn = opts));
+  const computers = built.sandboxResources.forTurn({ actorId: ALICE, scopeId: home, isCurrent: async () => true });
+  const computer = await computers.create(ALICE, home, await built.sandboxResources.defaultBackend());
+  await computers.setDefault(ALICE, home, computer.id);
+  const tidy = (await built.crons.list()).find((cron) => cron.ownerScopeId === scopeId("persona", ada.id))!;
+  await built.crons.update(tidy.id, { action: "!run true" });
+  await runNowSettled(built.scheduler, tidy.id);
+  const tidied = await verifyCapabilityToken(tidyTurn!.env!.AGENT_API_TOKEN!, TEST_CAPABILITY_SECRET);
+  assert.equal(tidied?.memory?.write, scopeId("persona", ada.id));
+});
+
+test("a persona's default model starts its new conversations, unless the turn asks for another", async () => {
+  const { built, personas, enable } = setup();
+  await enable(ALICE);
+  const ada = ok(await personas.create(ALICE, { name: "Ada" }));
+  ok(
+    await personas.setAccess(ALICE, ada.id, [
+      { scopeId: scopeId("personal", ALICE), role: "owner" },
+      { scopeId: "channel:C_MODEL", role: "read", pinned: true },
+    ]),
+  );
+  await built.config.setRuntimeSelection(scopeId("persona", ada.id), { modelId: "gpt-5.5" });
+  const turn = (n: number, model?: string) =>
+    built.app.turn({
+      surface: "test",
+      actor: { externalId: ALICE },
+      conversation: { kind: "channel", channelRef: "C_MODEL", threadRef: `channel:C_MODEL:t${n}` },
+      text: "hi",
+      ...(model ? { model } : {}),
+    });
+  assert.equal((await turn(1)).runtime?.modelId, "gpt-5.5");
+  assert.notEqual((await turn(2, "claude-sonnet-4-6")).runtime?.modelId, "gpt-5.5");
+});
+
+test("an agent's runtime write lands on the scope it names, only where it may write, never silently on its own", async () => {
+  const { built, personas, enable } = setup();
+  await enable(ALICE);
+  const ada = ok(await personas.create(ALICE, { name: "Ada" }));
+  ok(await personas.setAccess(ALICE, ada.id, [{ scopeId: scopeId("personal", ALICE), role: "owner" }]));
+  await built.modelCredentials.set("openai", "test-openai-key", ALICE);
+  const server = createInsecureTestServer(built.app, {
+    ...testCore(built),
+    capabilitySecret: TEST_CAPABILITY_SECRET,
+    runs: liveRunStore(),
+  });
+  server.listen(0);
+  try {
+    const put = async (actorId: string, scope = `persona:${ada.id}`) =>
+      fetch(`http://localhost:${(server.address() as AddressInfo).port}/v1/runtime-config`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-agent-capability": await mintCapabilityToken(
+            {
+              ...liveRunClaims(actorId),
+              actorId,
+              scopeId: scopeId("personal", actorId),
+              exp: Date.now() + CAPABILITY_TTL_MS,
+            },
+            TEST_CAPABILITY_SECRET,
+          ),
+        },
+        body: JSON.stringify({ scopeId: scope, modelId: "gpt-6.1-sol" }),
+      });
+    assert.equal((await put(BOB)).status, 403);
+    assert.equal((await put(ALICE, "channel:C_ELSEWHERE")).status, 403);
+    assert.equal((await put(ALICE)).status, 200);
+    assert.equal((await built.config.getRuntimeSelectionDurable(scopeId("persona", ada.id)))?.modelId, "gpt-6.1-sol");
+    assert.equal(await built.config.getRuntimeSelectionDurable(scopeId("personal", ALICE)), null);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("one turn_start call routes a DM to the persona it is addressed to, alongside model routing", async () => {
+  const states: string[] = [];
+  let toAda = 0.9;
+  const decisionBackend: DecisionBackend = {
+    async choose({ state }) {
+      states.push(state);
+      return { "route-ada": { ada: toAda, keep: 1 - toAda }, deep: { deep: 0.8, keep: 0.2 } };
+    },
+  };
+  const { built, personas, enable, sysprompt } = setup({ decisionBackend });
+  for (const who of [ALICE, BOB]) await enable(who);
+  const ada = ok(await personas.create(ALICE, { name: "Ada" }));
+  const by = { actorId: ALICE };
+  await built.decisions!.saveProvider(testTenant, { id: "gw", protocol: "chat-completions" }, by);
+  const rule = (id: string, option: string, chosen: Omit<DecisionRule["options"][string], "description">) =>
+    built.decisions!.saveRule(
+      testTenant,
+      {
+        id,
+        hook: "turn_start",
+        question: id,
+        options: { keep: { description: "No", action: "keep" }, [option]: { description: "Yes", ...chosen } },
+        model: { provider: "gw", model: "example/decision-model" },
+        mode: "enforce",
+        onError: "keep",
+      },
+      by,
+    );
+  await rule("route-ada", "ada", { action: "use_persona", persona: ada.id });
+  await rule("deep", "deep", { action: "use_runtime", runtime: { modelId: "gpt-5.5" } });
+
+  const first = await sysprompt(ALICE, { kind: "dm", threadRef: "dm:U_ALICE:routed" });
+  assert.match(first.reply, /## Persona: Ada[\s\S]*route-ada routed this conversation/);
+  assert.equal((await built.sessions.get(first.sessionId))?.personaId, ada.id);
+  assert.equal(states.length, 1);
+  assert.match(states[0]!, /conversation: dm/);
+
+  toAda = 0.1;
+  const plain = await built.app.turn({
+    surface: "test",
+    actor: { externalId: ALICE },
+    conversation: { kind: "dm", threadRef: "dm:U_ALICE:plain" },
+    text: "hi",
+    conversationHeader: "You are replying in a thread you started.",
+    priorTurns: [{ role: "assistant", text: "Nightly report from Ada" }],
+  });
+  assert.match(
+    states[1]!,
+    /Conversation so far:\nYou are replying in a thread you started\.\n\n.*Nightly report from Ada/,
+  );
+  assert.equal(plain.runtime?.modelId, "gpt-5.5");
+  assert.equal((await built.sessions.get(plain.sessionId!))?.personaId, undefined);
+  assert.equal(states.length, 2);
+
+  toAda = 0.9;
+  const bob = await sysprompt(BOB, { kind: "dm", threadRef: "dm:U_BOB:routed" });
+  assert.equal(bob.reply.includes("## Persona:"), false);
+  assert.equal((await built.sessions.get(bob.sessionId))?.personaId, undefined);
+  assert.match(bob.reply, /route-ada picked the persona .* can.t use it here/);
+
+  const bea = ok(await personas.create(ALICE, { name: "Bea" }));
+  ok(
+    await personas.setAccess(ALICE, bea.id, [
+      { scopeId: scopeId("personal", ALICE), role: "owner" },
+      { scopeId: "channel:C_BEA", role: "read", pinned: true },
+    ]),
+  );
+  const pinned = await sysprompt(ALICE, { kind: "channel", channelRef: "C_BEA", threadRef: "channel:C_BEA:t1" });
+  assert.match(pinned.reply, /## Persona: Bea[\s\S]*pinned here[\s\S]*PUT \/v1\/sessions\/:id\/persona/);
+  const c = { surface: "cron", origin: { kind: "automation" as const }, actor: { externalId: ALICE }, text: "hi" };
+  const cron = await built.app.turn({ ...c, conversation: { kind: "dm", threadRef: "cron:1" }, personaId: bea.id });
+  assert.equal(cron.persona?.id, bea.id);
+});
+
+test("wildcard persona turn_start rule offers only personas the sender can use in that scope", async () => {
+  const offered: Record<string, string>[] = [];
+  const decisionBackend: DecisionBackend = {
+    async choose({ questions }) {
+      const opts = questions["route-any"]!.options;
+      offered.push(opts);
+      const pick = Object.keys(opts).filter((k) => k !== "keep")[offered.length === 2 ? 1 : 0]!;
+      return { "route-any": Object.fromEntries(Object.keys(opts).map((k) => [k, k === pick ? 0.9 : 0.1])) };
+    },
+  };
+  const { built, personas, enable, sysprompt } = setup({ decisionBackend });
+  for (const who of [ALICE, BOB]) await enable(who);
+  const ada = ok(await personas.create(ALICE, { name: "Ada", description: "Haiku" }));
+  const bea = ok(await personas.create(ALICE, { name: "Bea" }));
+  const grants = [
+    { scopeId: scopeId("personal", ALICE), role: "owner" },
+    { scopeId: "channel:C_DYN", role: "read" },
+  ];
+  ok(await personas.setAccess(ALICE, bea.id, grants));
+  const by = { actorId: ALICE };
+  await built.decisions!.saveProvider(testTenant, { id: "gw", protocol: "chat-completions" }, by);
+  const options = {
+    keep: { description: "No", action: "keep" as const },
+    any: { description: "Any", action: "use_persona" as const, persona: "*" },
+  };
+  const model = { provider: "gw", model: "example/decision-model" };
+  await built.decisions!.saveRule(
+    testTenant,
+    { id: "route-any", hook: "turn_start", question: "Pick", options, model, mode: "enforce", onError: "keep" },
+    by,
+  );
+  const dm = await sysprompt(ALICE, { kind: "dm", threadRef: "dm:U_ALICE:dyn" });
+  assert.deepEqual(offered[0], { keep: "No", p1: "Ada: Haiku", p2: "Bea" });
+  assert.equal((await built.sessions.get(dm.sessionId))?.personaId, ada.id);
+  assert.match((await sysprompt(ALICE, { kind: "dm", threadRef: "dm:U_ALICE:dyn" })).reply, /routed.*persona Bea/);
+  assert.equal((await built.sessions.get(dm.sessionId))?.personaId, bea.id);
+  const bobDm = await sysprompt(BOB, { kind: "dm", threadRef: "dm:U_BOB:dyn" });
+  assert.equal(offered.length, 2);
+  assert.equal((await built.sessions.get(bobDm.sessionId))?.personaId, undefined);
+  const bobCh = await sysprompt(BOB, { kind: "channel", channelRef: "C_DYN", threadRef: "channel:C_DYN:t1" });
+  assert.deepEqual(offered[2], { keep: "No", p1: "Bea" });
+  assert.equal((await built.sessions.get(bobCh.sessionId))?.personaId, bea.id);
 });

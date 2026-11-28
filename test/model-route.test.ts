@@ -15,6 +15,7 @@ import { runtimeConfigBody } from "../src/api/runtime-config.ts";
 import { testConfigStore } from "./support/test-database.ts";
 import { orgScope } from "../src/config.ts";
 import { installFakeClaudeCode } from "./support/fake-claude-code.ts";
+import { personalScope } from "../src/types.ts";
 
 const GATEWAY = {
   url: "https://gateway.example/v1",
@@ -107,7 +108,7 @@ function turn(
     systemPrompt: "BASE",
     history: [],
     tools: {} as AgentTurnInput["tools"],
-    scopeLabel: "personal:tester" as AgentTurnInput["scopeLabel"],
+    scopeLabel: personalScope("tester") as AgentTurnInput["scopeLabel"],
     orgScopeId: "org:test" as AgentTurnInput["orgScopeId"],
     runtime: { modelId, ...runtime },
     emit: async (item: NewItem) => ({ ...item, seq: seq++, createdAt: Date.now() }) as unknown as Item,
@@ -256,7 +257,7 @@ test("a summary that fails everywhere names each route it tried and why", async 
         (e: unknown) => e,
       );
       assert.ok(error instanceof ProviderTurnError);
-      assert.equal(error.code, "model_budget");
+      assert.equal(error.code, "auth");
       assert.match(error.message, /shared model gateway.*Budget has been exceeded/s);
       assert.match(error.message, /fallback .*organization's own provider key or subscription\).*key revoked/s);
     },
@@ -308,11 +309,19 @@ test("a fallback that fails keeps the original refusal and says what happened to
   );
 });
 
-for (const [account, anthropic, fallbackModel, verb, expectedHosts, claudeCodeCalls] of [
-  ["subscription", "sk-ant-oat01-subscription", "gpt-6-astra", "never falls back", [], 1],
-  ["subscription", "sk-ant-oat01-subscription", "codex/gpt-6-astra", "falls back", ["chatgpt.com"], 1],
-  ["subscription", "sk-ant-oat01-subscription", "claude-sonnet-5", "never falls back", [], 1],
-  ["metered", "sk-ant-api03-metered", "gpt-6-astra", "falls back", ["api.anthropic.com", "api.openai.com"], 0],
+for (const [account, anthropic, fallbackModel, verb, expectedHosts, claudeCodeCalls, expectedCode] of [
+  ["subscription", "sk-ant-oat01-subscription", "gpt-6-astra", "never falls back", [], 1, "auth"],
+  ["subscription", "sk-ant-oat01-subscription", "codex/gpt-6-astra", "falls back", ["chatgpt.com"], 1, "unknown"],
+  ["subscription", "sk-ant-oat01-subscription", "claude-sonnet-5", "never falls back", [], 1, "auth"],
+  [
+    "metered",
+    "sk-ant-api03-metered",
+    "gpt-6-astra",
+    "falls back",
+    ["api.anthropic.com", "api.openai.com"],
+    0,
+    "bad_request",
+  ],
 ] as const) {
   test(`a ${account} Claude turn ${verb} to ${fallbackModel}`, async (t) => {
     const claudeCode = await installFakeClaudeCode(() => ({
@@ -336,7 +345,7 @@ for (const [account, anthropic, fallbackModel, verb, expectedHosts, claudeCodeCa
           (e: unknown) => e,
         );
         assert.ok(error instanceof ProviderTurnError);
-        assert.equal(error.code, "auth");
+        assert.equal(error.code, expectedCode);
         assert.deepEqual([...new Set(calls.map((call) => call.host))], expectedHosts);
         assert.equal(claudeCode.calls.length, claudeCodeCalls, "only the subscription uses Claude Code");
       },

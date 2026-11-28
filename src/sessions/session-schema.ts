@@ -1,4 +1,3 @@
-import { PUBLISHED_SESSION_UPGRADE } from "./published-upgrade.ts";
 import type { PgMigrationDefinition } from "../persistence/pg-pool.ts";
 import { authoredUserTurn } from "./items.ts";
 import { TENANCY, tenantRowSecurity, tenantTables } from "../tenants/migrations.ts";
@@ -332,90 +331,6 @@ const SESSION_FACTS: PgMigrationDefinition = {
   ],
 };
 
-const SESSION_FACTS_COPY: PgMigrationDefinition = {
-  id: "sessions/store/0054-session-facts-copy",
-  autocommit: true,
-  statements: [
-    `CREATE OR REPLACE FUNCTION qm_session_fact_json(run_id TEXT, raw TEXT) RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $fact_json$
-BEGIN
-  RETURN raw::jsonb;
-EXCEPTION WHEN invalid_text_representation OR untranslatable_character THEN
-  RAISE WARNING 'session facts copy skipped run %: % (SQLSTATE %)', run_id, SQLERRM, SQLSTATE;
-  RETURN NULL;
-END $fact_json$`,
-    `CREATE OR REPLACE PROCEDURE qm_copy_session_facts() LANGUAGE plpgsql AS $session_facts$
-DECLARE
-  after_id TEXT := '';
-  page TEXT[];
-BEGIN
-  IF to_regclass('runs') IS NULL THEN
-    RETURN;
-  END IF;
-  LOOP
-  SELECT array_agg(id ORDER BY id) INTO page FROM (SELECT id FROM sessions WHERE id > after_id ORDER BY id LIMIT 2000) next_page;
-  EXIT WHEN page IS NULL;
-  after_id := page[array_length(page, 1)];
-  UPDATE sessions s
-  SET slack_binding = COALESCE(s.slack_binding, facts.slack_binding),
-      runtime = COALESCE(s.runtime, facts.runtime),
-      spawn_meta = COALESCE(s.spawn_meta, facts.context::text)
-  FROM (
-    SELECT x.id,
-      binding.value AS slack_binding,
-      label.value AS runtime,
-      CASE WHEN public.request IS NOT NULL THEN (
-        SELECT COALESCE(jsonb_object_agg(key, value), '{}') FROM jsonb_each(public.request)
-        WHERE key IN ('surfaceTools', 'deliveryCandidates', 'unattendedGrants', 'externalSlack', 'scopeVersion',
-          'sessionParticipantIds', 'conversation', 'actor', 'deliveryTarget', 'timezone', 'readOnly', 'model',
-          'thinkingLevel', 'fastMode')
-          AND value <> 'null' AND (key = 'fastMode' OR value NOT IN ('false', '""'))
-      ) || jsonb_build_object(
-        'surface', COALESCE(NULLIF(public.request->'surface', 'null'), '"web"'),
-        'origin', CASE
-          WHEN public.request->'origin'->>'kind' = 'automation' OR public.request->>'triggered' = 'true' THEN
-            jsonb_strip_nulls(jsonb_build_object('kind', 'automation', 'destination',
-              COALESCE(public.request->'origin'->'destination', public.request->'triggerDestination')))
-          WHEN public.request->'origin'->>'kind' = 'ambient' OR public.request->>'unprompted' = 'true' THEN
-            CASE WHEN public.request->'origin'->>'live' = 'true' OR public.request->>'liveActor' = 'true'
-              THEN '{"kind": "ambient", "live": true}'::jsonb ELSE '{"kind": "ambient"}'::jsonb END
-          WHEN public.request->'origin'->>'kind' = 'human' OR public.request->>'liveActor' = 'true' THEN '{"kind": "human"}'::jsonb
-          WHEN public.request->'origin' IS NULL OR public.request->'origin'->>'kind' = 'direct' THEN '{"kind": "direct"}'::jsonb
-          ELSE '{"kind": "automation"}'::jsonb
-        END)
-      END AS context
-    FROM sessions x
-    LEFT JOIN LATERAL (
-      SELECT qm_session_fact_json(id, request)->'slackSource' AS value FROM runs
-      WHERE session_id = x.thread_ref AND COALESCE(qm_session_fact_json(id, request)->'slackSource', 'null') <> 'null'
-      ORDER BY created_at DESC, seq DESC LIMIT 1
-    ) binding ON x.surface = 'slack'
-    LEFT JOIN LATERAL (
-      SELECT qm_session_fact_json(id, result)->'runtime' AS value FROM runs
-      WHERE session_id = x.thread_ref AND COALESCE(qm_session_fact_json(id, result)->'runtime', 'null') <> 'null'
-      ORDER BY created_at DESC, seq DESC LIMIT 1
-    ) label ON true
-    LEFT JOIN LATERAL (
-      SELECT request FROM (SELECT qm_session_fact_json(id, request) AS request, created_at, seq FROM runs WHERE session_id = x.thread_ref) owned
-      WHERE request IS NOT NULL AND COALESCE(request->>'privateSessionMessage', 'false') <> 'true'
-        AND COALESCE(request->>'sessionSenderId', '') = ''
-        AND COALESCE(request->>'delegatingRunId', '') = ''
-        AND COALESCE(request->'swarm', 'null') IN ('null', 'false')
-      ORDER BY created_at DESC, seq DESC LIMIT 1
-    ) public ON x.thread_ref NOT LIKE 'agent:main:subagent:%' AND x.thread_ref NOT LIKE 'swarm:%'
-    WHERE x.id = ANY(page) AND ((x.surface = 'slack' AND x.slack_binding IS NULL) OR x.runtime IS NULL OR x.spawn_meta IS NULL)
-  ) facts
-  WHERE s.id = facts.id
-    AND ((s.slack_binding IS NULL AND facts.slack_binding IS NOT NULL) OR (s.runtime IS NULL AND facts.runtime IS NOT NULL)
-      OR (s.spawn_meta IS NULL AND facts.context IS NOT NULL));
-  COMMIT;
-  END LOOP;
-END $session_facts$`,
-    `CALL qm_copy_session_facts()`,
-    `DROP PROCEDURE qm_copy_session_facts()`,
-    `DROP FUNCTION qm_session_fact_json(TEXT, TEXT)`,
-  ],
-};
-
 const PARTICIPANT_MEMBERSHIP: PgMigrationDefinition = {
   id: "sessions/store/0055-participant-membership",
   statements: [
@@ -579,16 +494,114 @@ const DROP_PARTICIPANT_WINDOWS: PgMigrationDefinition = {
   ],
 };
 
+const HUMAN_PROMPT_INDEX: PgMigrationDefinition = {
+  id: "sessions/store/0062-human-prompt-index",
+  statements: [
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS items_human_prompt ON items(tenant_id, session_id, seq DESC)
+     WHERE kind IN ('UserMessage', 'SteeringMessage') AND hidden IS DISTINCT FROM true
+       AND NOT (body @> '{"overheard":true}')
+       AND (body->>'speakerId' IS NOT NULL OR body @> '{"slackReplyReceipt":true}'
+         OR (kind = 'SteeringMessage' AND author IS NOT NULL))`,
+  ],
+};
+
+const BOT_WORK_COLUMN: PgMigrationDefinition = {
+  id: "sessions/store/0064-bot-work",
+  statements: [
+    `SET LOCAL lock_timeout = '5s'`,
+    `CREATE OR REPLACE FUNCTION session_bot_work(spawn_meta TEXT) RETURNS BOOLEAN LANGUAGE plpgsql IMMUTABLE AS $bot_work$
+BEGIN
+  RETURN COALESCE(spawn_meta::jsonb -> 'botActor' = 'true'::jsonb, false);
+EXCEPTION WHEN invalid_text_representation OR untranslatable_character THEN
+  RETURN false;
+END $bot_work$`,
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bot_work BOOLEAN NOT NULL GENERATED ALWAYS AS (session_bot_work(spawn_meta)) STORED`,
+  ],
+};
+
+const BACKFILL_NULL_CALL_IDS: PgMigrationDefinition = {
+  id: "sessions/store/0065-backfill-null-call-ids",
+  statements: [
+    `SET LOCAL lock_timeout = '5s'`,
+    `CREATE TEMP TABLE null_call_items ON COMMIT DROP AS
+      SELECT tenant_id, session_id, turn_id, kind, seq,
+             row_number() OVER (PARTITION BY tenant_id, session_id, turn_id, kind ORDER BY seq) AS rn
+        FROM items WHERE call_id IS NULL AND kind IN ('ToolCall', 'ToolResult')`,
+    `CREATE TEMP TABLE backfilled_call_ids ON COMMIT DROP AS
+      SELECT tenant_id, session_id, turn_id, rn, 'call_backfill_' || gen_random_uuid() AS call_id
+        FROM null_call_items WHERE kind = 'ToolCall'`,
+    `INSERT INTO backfilled_call_ids
+      SELECT r.tenant_id, r.session_id, r.turn_id, r.rn, 'call_backfill_' || gen_random_uuid()
+        FROM null_call_items r
+       WHERE r.kind = 'ToolResult' AND NOT EXISTS (
+         SELECT 1 FROM null_call_items c
+          WHERE c.kind = 'ToolCall' AND c.tenant_id = r.tenant_id AND c.session_id = r.session_id
+            AND c.turn_id IS NOT DISTINCT FROM r.turn_id AND c.rn = r.rn)`,
+    `DO $backfill_null_call_ids$ BEGIN
+       IF EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'items_append_only' AND tgrelid = 'items'::regclass) THEN
+         ALTER TABLE items DISABLE TRIGGER items_append_only;
+       END IF;
+     END $backfill_null_call_ids$`,
+    `UPDATE items i SET call_id = b.call_id
+       FROM null_call_items n
+       JOIN backfilled_call_ids b
+         ON b.tenant_id = n.tenant_id AND b.session_id = n.session_id
+        AND b.turn_id IS NOT DISTINCT FROM n.turn_id AND b.rn = n.rn
+      WHERE i.tenant_id = n.tenant_id AND i.session_id = n.session_id AND i.seq = n.seq`,
+    `DO $backfill_null_call_ids$ BEGIN
+       IF EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'items_append_only' AND tgrelid = 'items'::regclass) THEN
+         ALTER TABLE items ENABLE TRIGGER items_append_only;
+       END IF;
+     END $backfill_null_call_ids$`,
+  ],
+};
+
+const TOOL_CALL_ID_CONSTRAINT: PgMigrationDefinition = {
+  id: "sessions/store/0066-tool-call-id-constraint",
+  autocommit: true,
+  statements: [
+    `ALTER TABLE items DROP CONSTRAINT IF EXISTS items_tool_call_id_present`,
+    `ALTER TABLE items ADD CONSTRAINT items_tool_call_id_present
+       CHECK (call_id IS NOT NULL OR kind NOT IN ('ToolCall', 'ToolResult')) NOT VALID`,
+    `ALTER TABLE items VALIDATE CONSTRAINT items_tool_call_id_present`,
+  ],
+};
+
+const SESSION_EPHEMERAL: PgMigrationDefinition = {
+  id: "sessions/store/0067-ephemeral",
+  statements: [
+    `SET LOCAL lock_timeout = '5s'`,
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ephemeral BOOLEAN NOT NULL DEFAULT false`,
+    `CREATE INDEX IF NOT EXISTS idx_sessions_ephemeral_created ON sessions (id) WHERE ephemeral = true`,
+  ],
+};
+
+const SESSION_EPHEMERAL_CLAIM: PgMigrationDefinition = {
+  id: "sessions/store/0068-ephemeral-claim",
+  statements: [
+    claimFunction(
+      "claim_expired_ephemeral_sessions",
+      "cutoff bigint, lim integer, after_id text DEFAULT ''",
+      `SELECT tenant_id, id FROM sessions
+        WHERE ephemeral = true AND COALESCE(last_activity, created_at) < $1 AND id > $3
+        ORDER BY id LIMIT $2`,
+    ),
+  ],
+};
+
+const PARTICIPANT_NOTIFIED_AT: PgMigrationDefinition = {
+  id: "sessions/store/0069-participant-notified-at",
+  statements: [`SET LOCAL lock_timeout = '5s'`, `ALTER TABLE participants ADD COLUMN IF NOT EXISTS notified_at BIGINT`],
+};
+
 export const SESSION_MIGRATIONS = [
   ...TENANCY,
-  ...PUBLISHED_SESSION_UPGRADE,
   SESSION_SCHEMA,
   MESSAGE_SEARCH_INDEX,
   DROP_ITEMS_SEARCH,
   TENANT_BACKFILL,
   SPEND_RECOVERY_INDEX,
   SESSION_FACTS,
-  SESSION_FACTS_COPY,
   PARTICIPANT_MEMBERSHIP,
   DROP_TENANT_PREBUILD_INDEXES,
   ...SESSION_TABLES,
@@ -599,6 +612,13 @@ export const SESSION_MIGRATIONS = [
   DROP_SESSION_LEASES,
   DROP_ITEMS_TARGET_SEQ,
   DROP_PARTICIPANT_WINDOWS,
+  HUMAN_PROMPT_INDEX,
+  BOT_WORK_COLUMN,
+  BACKFILL_NULL_CALL_IDS,
+  TOOL_CALL_ID_CONSTRAINT,
+  SESSION_EPHEMERAL,
+  SESSION_EPHEMERAL_CLAIM,
+  PARTICIPANT_NOTIFIED_AT,
 ];
 
 export const ancestry = (seed: string): string => `ancestry AS (

@@ -1,11 +1,12 @@
 import "./side-chat.css";
-import { cachedTranscript, storeTranscript } from "./transcript-cache";
+import { cachedTranscript, refreshCachedTranscript, storeTranscript } from "./transcript-cache";
 import { passageOccurrence, passageRange } from "./passage-range";
 import { html, nothing } from "lit";
 import { markdown } from "./message-markdown";
 import { retractedReason } from "./items";
 import { messageWorkTimeline } from "./timeline";
 import { ref } from "lit/directives/ref.js";
+import { repeat } from "lit/directives/repeat.js";
 import { ArrowUp, ArrowUpRight, Maximize2, Minimize2, Minus, MessageSquare, X } from "lucide";
 import { tip } from "./tooltip";
 import {
@@ -19,13 +20,22 @@ import {
   type CoreSession,
 } from "./core-bridge";
 import { createConversation, disposeConversation, ensureDeliveryStream } from "./conversations";
-import { openSession, openSessionInto, refreshSessions } from "./sessions";
+import { openSession, openSessionInto, refreshSessions, workingMark } from "./sessions";
+import { markWorking } from "./session-list";
+import { liveWorkDuration } from "./live-work-duration";
+import { liveTurnOf } from "./working-dot";
 import type { Conversation, ConvCtx } from "./conv-types";
 import { messageEntrySeqs } from "./message-link";
 import { icon } from "./icons";
-import { brandMark, brandName } from "./ui";
+import { brandMark, brandName, sheenLabel } from "./ui";
 import { errMessage } from "../../chassis/src/errors";
 import { reportHandledError } from "./browser-errors";
+
+const PREVIEW_NOTE = {
+  loading: "Loading…",
+  ready: "No reply.",
+  failed: "Could not load preview. Open the side chat to retry.",
+};
 
 export function createSideChatController(ctx: ConvCtx) {
   let sourceId: string | null = null;
@@ -45,9 +55,10 @@ export function createSideChatController(ctx: ConvCtx) {
   let pendingAnchor: SelectionAnchor | null = null;
   let pendingQuote: string | null = null;
   let pendingDraft = "";
+  let sendOnOpen = false;
   let maximized = false;
   let includeExcerpt = true;
-  const previews = new Map<string, { text: string }>();
+  const previews = new Map<string, { text: string; state: keyof typeof PREVIEW_NOTE }>();
   let previewFrame: number | null = null;
   let error = "";
   let epoch = 0;
@@ -204,6 +215,14 @@ export function createSideChatController(ctx: ConvCtx) {
     void discuss(false, event.key);
   }
 
+  function pendingKeydown(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229 || event.key !== "Enter" || event.shiftKey) return;
+    event.preventDefault();
+    if (!pendingDraft.trim()) return;
+    sendOnOpen = true;
+    redraw();
+  }
+
   function panelKeydown(event: KeyboardEvent) {
     if (event.key !== "Escape" || event.defaultPrevented) return;
     event.preventDefault();
@@ -214,13 +233,14 @@ export function createSideChatController(ctx: ConvCtx) {
 
   async function loadPreview(session: CoreSession) {
     const id = sourceId;
-    const preview = { text: "Loading…" };
+    const preview = { ...(previews.get(session.id) ?? { text: "", state: "loading" as const }) };
     previews.set(session.id, preview);
     try {
       const page = await fetchTranscript(session.id, { tailTurns: 1 });
       const { items } = page;
       if (sourceId !== id || previews.get(session.id) !== preview) return;
       if (pendingQuote === null && !cachedTranscript(session.id)) storeTranscript(session.id, page);
+      else refreshCachedTranscript(session.id);
       const messages = itemsToMessages(items.filter((item) => item.seq > (session.forkBoundarySeq ?? -1))).filter(
         (message): message is AssistantWork => message.role === "assistant",
       );
@@ -232,11 +252,13 @@ export function createSideChatController(ctx: ConvCtx) {
             part.kind === "text" && !retractedReason(part.item) ? [part.item.text!] : [],
           ),
         );
-      preview.text = replies.join("\n\n") || "No reply yet.";
+      preview.text = replies.join("\n\n");
+      preview.state = "ready";
     } catch (cause) {
       reportHandledError("web:side_chat_preview", cause);
       if (sourceId !== id || previews.get(session.id) !== preview) return;
-      preview.text = "Could not load preview. Open the side chat to retry.";
+      preview.text = "";
+      preview.state = "failed";
     }
     if (previewFrame === null)
       previewFrame = window.requestAnimationFrame(() => {
@@ -245,13 +267,40 @@ export function createSideChatController(ctx: ConvCtx) {
       });
   }
 
-  function refreshHighlights() {
+  function collapsedBody(chat: CoreSession) {
+    const preview = previews.get(chat.id);
+    const state = preview?.state ?? "loading";
+    const text = preview?.text || (chat.working && state !== "failed" ? "" : PREVIEW_NOTE[state]);
+    return html`${text ? html` <div class="side-chat-preview">${markdown(text)}</div> ` : nothing}${
+      chat.working
+        ? html`<div class="side-chat-working work-head">
+            ${workingMark()}${sheenLabel("Working", true)}${
+              chat.workingSince === undefined
+                ? nothing
+                : html`<span class="work-elapsed"
+                    >${liveWorkDuration({ status: "working", startedAt: chat.workingSince, activity: [] })}</span
+                  >`
+            }
+          </div>`
+        : nothing
+    }`;
+  }
+
+  function refreshHighlights(fresh: readonly string[] = []) {
     const id = sourceId;
     if (!id) return;
     void api<{ sessions: CoreSession[] }>(`/api/sessions/${encodeURIComponent(id)}/side-chats`).then(
-      (result) => {
+      async (result) => {
         if (sourceId !== id) return;
-        chats = result.sessions ?? [];
+        const listed = result.sessions ?? [];
+        const finished = new Set(chats.filter((chat) => chat.working).map((chat) => chat.id));
+        const changed = (chat: CoreSession) => fresh.includes(chat.id) || (finished.has(chat.id) && !chat.working);
+        const loaded = listed.filter((chat) => chat.id !== active?.id && changed(chat));
+        await Promise.all(loaded.map(loadPreview));
+        if (loaded.length) await new Promise((resolve) => window.requestAnimationFrame(resolve));
+        if (sourceId !== id) return;
+        const order = new Map(chats.map((chat, position) => [chat.id, position]));
+        chats = listed.toSorted((left, right) => (order.get(left.id) ?? Infinity) - (order.get(right.id) ?? Infinity));
         redraw();
       },
       (cause) => {
@@ -265,12 +314,19 @@ export function createSideChatController(ctx: ConvCtx) {
 
   function close() {
     if (active) {
-      void loadPreview(active);
-      refreshHighlights();
+      const chat = active;
+      const id = sourceId;
+      const state = conversation?.state;
+      const live = state && liveTurnOf(state);
+      if (live) chats = markWorking(chats, live);
+      void Promise.resolve(state?.agent?.waitForIdle())
+        .catch((cause) => reportHandledError("web:side_chat_close", cause))
+        .then(() => sourceId === id && refreshHighlights([chat.id]));
     }
     pendingQuote = null;
     pendingAnchor = null;
     pendingDraft = "";
+    sendOnOpen = false;
     epoch++;
     busy = false;
     choices.clear();
@@ -427,15 +483,19 @@ export function createSideChatController(ctx: ConvCtx) {
       if (conversation === conv) {
         if (!loaded) throw new Error("Could not load side chat. Try again.");
         if (creating) conv.composer.state.draft = pendingDraft;
+        const send = creating && sendOnOpen;
         pendingQuote = null;
         pendingDraft = "";
+        sendOnOpen = false;
         redraw();
         conv.drawActiveChat();
         conv.composer.focusComposerEnd();
+        if (send) void conv.composer.submit();
       }
     } catch (cause) {
       reportHandledError("web:side_chat_open", cause);
       if (opening !== epoch) return;
+      sendOnOpen = false;
       error = errMessage(cause, "Could not open side chat.");
       redraw();
     }
@@ -488,7 +548,10 @@ export function createSideChatController(ctx: ConvCtx) {
       await show(result.session, true);
     } catch (cause) {
       reportHandledError("web:side_chat_create", cause);
-      if (opening === epoch) error = errMessage(cause, "Could not start side chat.");
+      if (opening === epoch) {
+        error = errMessage(cause, "Could not start side chat.");
+        sendOnOpen = false;
+      }
     } finally {
       if (opening === epoch) {
         busy = false;
@@ -532,9 +595,10 @@ export function createSideChatController(ctx: ConvCtx) {
     sync,
     onDelivery(threadRef: string) {
       const chat = chats.find((session) => session.threadRef === threadRef);
-      if (!chat) return;
-      previews.delete(chat.id);
-      redraw();
+      if (chat) refreshHighlights([chat.id]);
+    },
+    catchUp() {
+      if (chats.some((chat) => chat.working)) refreshHighlights();
     },
     select,
     dismissSelection,
@@ -621,7 +685,9 @@ export function createSideChatController(ctx: ConvCtx) {
           });
         })}
       >
-        ${matches.map(
+        ${repeat(
+          matches,
+          (chat) => chat.id,
           (chat) =>
             html` <div
               class="side-chat-card ${active?.id === chat.id ? "" : "collapsed"}"
@@ -663,11 +729,7 @@ export function createSideChatController(ctx: ConvCtx) {
                 ${chat.sideChat!.expanded ? icon(ArrowUpRight, 13) : nothing}
                 ${active?.id !== chat.id ? html`<b class="side-chat-more" aria-hidden="true">…</b>` : nothing}
               </button>
-              ${
-                active?.id === chat.id
-                  ? this.card()
-                  : html` <div class="side-chat-preview">${markdown(previews.get(chat.id)?.text || "Loading…")}</div> `
-              }
+              ${active?.id === chat.id ? this.card() : collapsedBody(chat)}
             </div>`,
         )}
         ${pending && !matches.some((chat) => chat.id === active?.id) ? this.card() : nothing}
@@ -757,6 +819,8 @@ export function createSideChatController(ctx: ConvCtx) {
                           aria-label="Ask about"
                           placeholder="Ask about…"
                           .value=${pendingDraft}
+                          ?readonly=${sendOnOpen}
+                          @keydown=${pendingKeydown}
                           @input=${(event: Event) => {
                             pendingDraft = (event.target as HTMLTextAreaElement).value;
                           }}

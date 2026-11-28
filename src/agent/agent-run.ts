@@ -147,6 +147,7 @@ export interface AgentOptions {
   controlTools?: boolean;
   sandboxResources?: boolean;
   memorySizedBackends?: string[];
+  sandboxImages?: string[];
   turnWallClockMs?: number;
   execTimeoutMs?: number;
   execTimeoutCeilingMs?: number;
@@ -382,6 +383,8 @@ export function createAgent(opts?: AgentOptions): Agent {
       ...(turn.surfacePrompt ? { surfacePrompt: turn.surfacePrompt } : {}),
       ...(turn.clientTools?.length ? { clientTools: turn.clientTools } : {}),
       ...(turn.readOnly ? { readOnly: true } : {}),
+      ...(turn.ephemeral ? { ephemeral: true } : {}),
+      ...(turn.botActor ? { botActor: true } : {}),
       ...(turn.memoryNotebookOnly ? { memoryNotebookOnly: true } : {}),
       ...(opts?.execTimeoutMs !== undefined ? { execTimeoutMs: opts.execTimeoutMs } : {}),
       ...(opts?.execTimeoutCeilingMs !== undefined ? { execTimeoutCeilingMs: opts.execTimeoutCeilingMs } : {}),
@@ -389,6 +392,7 @@ export function createAgent(opts?: AgentOptions): Agent {
       ...(opts?.backgroundJobTtlMaxMs !== undefined ? { backgroundJobTtlMaxMs: opts.backgroundJobTtlMaxMs } : {}),
       sandboxResources: opts?.sandboxResources,
       ...(opts?.memorySizedBackends?.length ? { memorySizedBackends: opts.memorySizedBackends } : {}),
+      ...(opts?.sandboxImages?.length ? { sandboxImages: opts.sandboxImages } : {}),
     });
   }
   async function createTurnSession(
@@ -495,8 +499,25 @@ export function createAgent(opts?: AgentOptions): Agent {
       const ref = turnToolRef(dispatched);
       let activeSteps: StepRecorder | undefined;
       const tools = recordingTools(createTurnTools(ref, dispatched), () => activeSteps);
-      const approvedTurn = await replayApprovedCalls(dispatched, ref, tools);
-      const resumed = await resumeInterruptedToolCall(approvedTurn, ref, tools as unknown as BridgedTool[]);
+      const opening = new AbortController();
+      const stopOpening =
+        signals && dispatched.runId && (dispatched.resumeToolCall || dispatched.approvedToolCalls?.length)
+          ? startSignalPoll(
+              signals,
+              dispatched.runId,
+              { onSteer: async () => false, onAbort: async () => opening.abort() },
+              { onError: (e) => swallow("pi: opening signal poll", e) },
+            )
+          : null;
+      const openingCancel = AbortSignal.any([opening.signal, ...(dispatched.cancel ? [dispatched.cancel] : [])]);
+      let approvedTurn: AgentTurnInput;
+      let resumed: Awaited<ReturnType<typeof resumeInterruptedToolCall>>;
+      try {
+        approvedTurn = await replayApprovedCalls(dispatched, ref, tools, openingCancel);
+        resumed = await resumeInterruptedToolCall(approvedTurn, ref, tools as unknown as BridgedTool[], openingCancel);
+      } finally {
+        await stopOpening?.();
+      }
       const turn = resumed ? { ...approvedTurn, history: resumed.history } : approvedTurn;
       const { entry } = await createTurnSession(
         withRequestHeaders(route.model, route.billing !== "model_gateway", wantFast),
@@ -676,6 +697,7 @@ export function createAgent(opts?: AgentOptions): Agent {
                       attachments: prepared?.attachments,
                       images: prepared?.images,
                       author: prepared?.author,
+                      speakerId: prepared?.speakerId,
                       authorName: prepared?.authorName,
                       withheld: prepared?.withheld,
                       acknowledge,
@@ -764,7 +786,7 @@ export function createAgent(opts?: AgentOptions): Agent {
             return true;
           } catch (e) {
             if (userAborted || turn.cancel?.aborted) return false;
-            fallbackFailure = fallbackFailed(failure, fallback, errMessage(e));
+            fallbackFailure = fallbackFailed(failure, fallback, e);
             throw fallbackFailure;
           }
         };
@@ -1013,7 +1035,7 @@ export function createAgent(opts?: AgentOptions): Agent {
 
         await settleGoal(false);
         const closingText = recoveryDead ? "" : (piLastAssistantTextOrThrow(entry.agentSession) ?? "");
-        const reply = entry.ref.silentRequested ? "" : closingText;
+        const reply = entry.ref.silentRequested ? "" : (turn.closingReply?.(closingText) ?? closingText);
         const closing = steps.closing(reply);
         await turn.emit({ kind: "AgentMessage", text: reply, step: closing?.step ?? null, body: { ...closing?.body } });
         const pendingApprovals = entry.ref.pendingApprovals ?? [];
@@ -1077,13 +1099,13 @@ export function createAgent(opts?: AgentOptions): Agent {
         try {
           return await summarize(fallback);
         } catch (fallbackError) {
-          throw fallbackFailed(failure, fallback, errMessage(fallbackError));
+          throw fallbackFailed(failure, fallback, fallbackError);
         }
       }
     },
 
-    contextTokenBudget(model?: string): number | undefined {
-      return contextTokenBudgetForModel(model && resolveModel(model) ? model : baseModelId());
+    contextTokenBudget(model?: string, cap?: number): number | undefined {
+      return contextTokenBudgetForModel(model && resolveModel(model) ? model : baseModelId(), cap);
     },
 
     async oneShot(systemPrompt: string, prompt: string, purpose?: ModelRequestPurpose): Promise<string | undefined> {

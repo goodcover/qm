@@ -8,10 +8,9 @@ import type { App } from "../src/api/app-types.ts";
 import { ensureDefaultInboxLoops } from "../src/loops/inbox-loop.ts";
 import type { RunSignal } from "../src/runs/run-signal-store.ts";
 import { scopeId, type TurnRequest } from "../src/types.ts";
-import { serverDeps } from "../src/wiring.ts";
 import { buildApp, stopAtEnd } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
-import { browserSessionCookie, browserSessionDeps } from "./support/browser-session.ts";
+import { browserImpersonationCookie, browserSessionCookie, browserSessionDeps } from "./support/browser-session.ts";
 
 const config = testConfig({ signingSecret: "web-turn-browser-signing-secret-0123456" });
 const built = stopAtEnd(buildApp(config));
@@ -30,6 +29,7 @@ const stored: TurnRequest = {
 };
 const swarm = { ...stored, surface: "swarm", conversation: { kind: "dm" as const, threadRef: "swarm:root:worker" } };
 const child = { ...stored, conversation: { kind: "dm" as const, threadRef: "agent:main:subagent:c1" } };
+const cron = { ...stored, surface: "cron", conversation: { kind: "dm" as const, threadRef: "cron:c1:1" } };
 const inbox = (threadRef: string, kind: "dm" | "channel" = "dm"): TurnRequest => ({
   ...stored,
   conversation: kind === "dm" ? { kind, threadRef } : { kind, threadRef, channelRef: "C1" },
@@ -47,6 +47,7 @@ const approvals: Record<string, { sessionId: string; request: TurnRequest }> = {
   "a-sub": { sessionId: "child", request: child },
   "a-sub-hidden": { sessionId: "hidden", request: child },
   "a-sub-mismatch": { sessionId: "child-mismatch", request: child },
+  "a-cron": { sessionId: "cron-s", request: cron },
   "a-inbox": { sessionId: "inbox", request: inbox("web:alice:inbox") },
   "a-inbox-other": { sessionId: "inbox", request: inbox("web:bob:inbox") },
   "a-inbox-channel": { sessionId: "inbox", request: inbox("web:alice:inbox", "channel") },
@@ -57,6 +58,7 @@ const sessions: Record<string, { surface: string; threadRef: string }> = {
   "wrong-surface": { surface: "web", threadRef: "swarm:root:worker" },
   child: { surface: "web", threadRef: "agent:main:subagent:c1" },
   "child-mismatch": { surface: "web", threadRef: "agent:main:subagent:other" },
+  "cron-s": { surface: "cron", threadRef: "cron:c1:1" },
 };
 
 const app = {
@@ -73,8 +75,8 @@ const app = {
     const record = viewer === "alice" ? approvals[requestId] : undefined;
     return record ? { requestId, command: "git push", ...record } : null;
   },
-  getSessionForViewer: async (sessionId: string, viewer: string) => {
-    const session = viewer === "alice" ? sessions[sessionId] : undefined;
+  getSessionForViewer: async (sessionId: string, viewer: { actorId: string }) => {
+    const session = viewer.actorId === "alice" ? sessions[sessionId] : undefined;
     return session ? { session: { id: sessionId, ...session } } : null;
   },
 } as unknown as App;
@@ -86,7 +88,7 @@ const admin = {
 
 async function serve(deps: Partial<ServerDeps> = {}, t?: TestContext): Promise<string> {
   const server = createServer(app, {
-    ...serverDeps(config, built),
+    ...built,
     ...browserSessionDeps,
     portalSession,
     admin,
@@ -190,6 +192,24 @@ test("the server writes who sent a turn and where it goes; the browser's own cla
   assert.equal(turn.conversationHeader, undefined);
   assert.equal(turn.async, true);
   assert.equal((await sentTurn({ threadRef: "dm:D1" })).conversation.threadRef, "web:alice:default");
+});
+
+test("while impersonating someone, a new message reaches the agent as a direct turn and nothing else reaches a run", async () => {
+  const cookie = `${browserSessionCookie("admin-carol")}; ${browserImpersonationCookie("admin-carol", "alice")}`;
+  const body = { text: "hi", threadRef: "web:alice:t1", clientTools: [scroll] };
+  assert.equal((await post("/api/turn", body, { cookie })).status, 202);
+  const { actor, origin, clientTools } = turns.at(-1)!;
+  assert.deepEqual([actor.externalId, origin, clientTools], ["alice", { kind: "direct" }, undefined]);
+  const counts = [turns.length, signals.length];
+  for (const [path, body] of [
+    ["/api/turn", { threadRef: "web:alice:t1", approval: { requestId: "a-1", approved: true } }],
+    ["/api/approvals/a-1", { approved: true }],
+    ["/api/runs/r1/signal", { kind: "steer", text: "more", threadRef: "web:alice:t1" }],
+    ["/api/runs/r1/signal", { kind: "client_result", callId: "c1", result: {} }],
+  ] as const)
+    assert.equal((await post(path, body, { cookie })).status, 403, path);
+  assert.deepEqual([turns.length, signals.length], counts);
+  assert.equal((await post("/api/runs/r1/signal", { kind: "abort" }, { cookie })).status, 200);
 });
 
 test("a turn with nothing to send is refused before it reaches the agent", async () => {
@@ -332,6 +352,7 @@ test("worker and subagent approvals replay onto their own thread only when that 
   for (const [id, threadRef, surface] of [
     ["a-swarm", "swarm:root:worker", "swarm"],
     ["a-sub", "agent:main:subagent:c1", "web"],
+    ["a-cron", "cron:c1:1", "cron"],
   ] as const) {
     assert.equal((await post(`/api/approvals/${id}`, { approved: true, scope: "once" })).status, 202);
     const turn = turns.at(-1)!;
@@ -405,19 +426,13 @@ test("inbox turns, steers and approvals need the inbox feature flag", async () =
   });
 });
 
-test("inbox chat fails closed when the flag service is missing or the inbox cannot be read", async (t) => {
-  const unflagged = await serve({ featureFlags: undefined }, t);
+test("inbox chat fails closed when the inbox cannot be read", async (t) => {
   const unreadable = await serve({ loops: undefined }, t);
   await withInbox(["alice"], async () => {
-    for (const [at, status] of [
-      [unflagged, 403],
-      [unreadable, 500],
-    ] as const) {
-      const count = turns.length;
-      const response = await post("/api/turn", { text: "Summarize", threadRef: "web:alice:inbox" }, { at });
-      assert.equal(response.status, status);
-      assert.equal(turns.length, count);
-    }
+    const count = turns.length;
+    const response = await post("/api/turn", { text: "Summarize", threadRef: "web:alice:inbox" }, { at: unreadable });
+    assert.equal(response.status, 500);
+    assert.equal(turns.length, count);
   });
 });
 

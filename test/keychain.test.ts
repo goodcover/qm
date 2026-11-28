@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
-import { type BuiltApp } from "../src/wiring.ts";
-import { buildApp } from "./support/build-app.ts";
+import { type Core } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { createServer } from "../src/api/server.ts";
 import {
   createKeychain,
@@ -19,18 +19,20 @@ import {
   KeychainError,
   type Keychain,
   type KeychainGrant,
+  type KeychainCredential,
 } from "../src/credentials/keychain.ts";
 import { type DurableMap, type DurableMapSelect } from "../src/persistence/durable-map.ts";
 import { envKey } from "../src/credentials/connector-token.ts";
 import { deriveConnectorKey, encryptSecret } from "../src/connectors/connector-client-store.ts";
 import { mintCapabilityToken, CAPABILITY_TTL_MS, type CapabilityClaims } from "../src/auth/capability-token.ts";
-import { scopeId, type TurnRequest } from "../src/types.ts";
+import { scopeId, type TurnRequest, personalScope } from "../src/types.ts";
 import { fakeSprites } from "./support/auto-fake-sprites.ts";
 import { testConfig } from "./support/test-config.ts";
 import { selectDefaultSandbox } from "./support/default-sandbox.ts";
 import { materializeGrant } from "./support/materialize-grant.ts";
 import { testAdvisoryLock, testMap, testDatabaseUrl } from "./support/test-database.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { liveRunClaims, liveRunStore } from "./support/live-run.ts";
 
 const KEY = deriveConnectorKey("keychain-test-key");
 
@@ -251,7 +253,7 @@ test("legacy retry grants remain consumed and invalidate prepared uses", async (
 test("materializeOwnById: the owner's own credential needs no grant — scope, ownership, expiry, and connectors enforced", async () => {
   const k = kc();
   const cred = await k.save(GH);
-  const own = await k.materializeOwnById("U1", cred.id, "personal:U1");
+  const own = await k.materializeOwnById("U1", cred.id, personalScope("U1"));
   assert.ok(own.kind === "env" && own.env[0]!.value === "ghp_secret");
   assert.equal(own.grantId, undefined, "own use carries no grant");
 
@@ -261,7 +263,7 @@ test("materializeOwnById: the owner's own credential needs no grant — scope, o
     "own use never crosses into a shared scope",
   );
   await assert.rejects(
-    k.materializeOwnById("U2", cred.id, "personal:U2"),
+    k.materializeOwnById("U2", cred.id, personalScope("U2")),
     (e: KeychainError) => e.status === 404,
     "someone else's credential id reads as unknown",
   );
@@ -274,7 +276,7 @@ test("materializeOwnById: the owner's own credential needs no grant — scope, o
     expiresAt: Date.now() - 1,
   });
   await assert.rejects(
-    k.materializeOwnById("U1", stale.id, "personal:U1"),
+    k.materializeOwnById("U1", stale.id, personalScope("U1")),
     (e: KeychainError) => e.status === 410,
     "an expired credential does not materialize",
   );
@@ -284,7 +286,7 @@ test("materializeOwnById: the owner's own credential needs no grant — scope, o
     expiresAt: Date.now() + 3_600_000,
   });
   const cid = (await k.listConnectorsByOwners(["U1"])).get("U1")![0]!.credentialId;
-  const conn = await k.materializeOwnById("U1", cid, "personal:U1");
+  const conn = await k.materializeOwnById("U1", cid, personalScope("U1"));
   assert.ok(
     conn.kind === "env" && conn.env[0]!.key === envKey("gmail.googleapis.com") && conn.env[0]!.value === "ya29.own",
   );
@@ -312,7 +314,7 @@ test("a grant row pointing at a broker credential cannot materialize (defense in
     (e: KeychainError) => e.status === 403,
   );
   await assert.rejects(
-    k.materializeOwnById(ORG, broker.id, `personal:${ORG}`),
+    k.materializeOwnById(ORG, broker.id, personalScope(ORG)),
     (e: KeychainError) => e.status === 403,
     "own-use refuses broker records too",
   );
@@ -489,6 +491,21 @@ describe("connectors are grantable like any keychain record", () => {
     });
     assert.doesNotMatch(md, /Alex|gmail|[a-f0-9]{16}/);
   });
+});
+
+test("a save keeps a writer lease claimed while the save runs", async () => {
+  const creds = testMap<KeychainCredential>();
+  const keychain = (map: DurableMap<KeychainCredential>) =>
+    createKeychain({ lock: testAdvisoryLock(), creds: map, grants: testMap(), asks: testMap(), key: KEY });
+  const k = keychain(creds);
+  const { id } = await k.save(GH);
+  const writer = { holder: "A", until: Date.now() + 60_000 };
+  const claim = () => k.claimWriter(GH.ownerId, id, writer);
+  const get = async (key: string) => [await creds.get(key), await claim()][0] as KeychainCredential | null;
+  const mutateMany: typeof creds.mutateMany = async (updates) =>
+    (await Promise.all([creds.mutateMany(updates), claim()]))[0];
+  await keychain({ ...creds, get, mutateMany }).save(GH);
+  assert.deepEqual((await creds.get(id))?.writer, writer);
 });
 
 test("revoking a once-grant that is claimed mid-revoke keeps it used", async () => {
@@ -985,7 +1002,7 @@ test("manifest: own credentials need no grant but require explicit execution req
   });
   const entries = await k.listByOwner("U1");
   const own = renderKeychainManifest({
-    scopeId: "personal:U1",
+    scopeId: personalScope("U1"),
     conversationKind: "dm",
     actorId: "U1",
     members: [{ id: "U1", displayName: "Alice" }],
@@ -1004,7 +1021,7 @@ test("manifest: own credentials need no grant but require explicit execution req
   assert.doesNotMatch(own, /request-access|grant/);
   assert.equal(
     renderKeychainManifest({
-      scopeId: "personal:U1",
+      scopeId: personalScope("U1"),
       conversationKind: "dm",
       actorId: "U1",
       scopeGrants: [],
@@ -1012,7 +1029,7 @@ test("manifest: own credentials need no grant but require explicit execution req
       entriesByOwner: new Map([["U1", entries]]),
     }),
     renderKeychainManifest({
-      scopeId: "personal:U1",
+      scopeId: personalScope("U1"),
       conversationKind: "dm",
       actorId: "U1",
       scopeGrants: [],
@@ -1023,7 +1040,7 @@ test("manifest: own credentials need no grant but require explicit execution req
   );
 
   const other = renderKeychainManifest({
-    scopeId: "personal:U2",
+    scopeId: personalScope("U2"),
     conversationKind: "dm",
     actorId: "U2",
     members: [{ id: "U2" }, { id: "U1", displayName: "Alice" }],
@@ -1048,7 +1065,7 @@ const SECRET = "keychain-route-secret".repeat(3);
 describe("/v1/keychain routes (capability-authed)", () => {
   let server: Server;
   let base: string;
-  let built: BuiltApp;
+  let built: Core;
 
   const capFor = async (actorId: string, scope = scopeId("personal", actorId), extra: Partial<CapabilityClaims> = {}) =>
     await mintCapabilityToken({ actorId, scopeId: scope, exp: Date.now() + CAPABILITY_TTL_MS, ...extra }, SECRET);
@@ -1082,15 +1099,10 @@ describe("/v1/keychain routes (capability-authed)", () => {
       { groupId: "G_CONN", principalId: "carol@conn" },
     ]);
     server = createServer(built.app, {
+      ...testCore(built),
       replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
-      keychain: built.keychain,
-      auditLog: built.auditLog,
-      credentialUsage: built.credentialUsage,
-      sessions: built.sessions,
-      runs: built.runs,
-      signals: built.signals,
-      identity: built.identity,
+      runs: liveRunStore(built.runs),
     });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -1136,7 +1148,7 @@ describe("/v1/keychain routes (capability-authed)", () => {
 
   it("env grants expose the credential's execution handle; committing a once grant consumes it", async () => {
     const owner = "HANDLE_OWNER";
-    const cap = await capFor(owner, scopeId("personal", owner), { liveActor: true });
+    const cap = await capFor(owner, scopeId("personal", owner), { internalAudience: true, personAuthority: true });
     const saved = (await (
       await post(
         "/v1/keychain/credentials",
@@ -1314,6 +1326,48 @@ describe("/v1/keychain routes (capability-authed)", () => {
     assert.equal(body.grants.find((entry: any) => entry.id === grant!.id)?.status, "active");
     assert.ok(!JSON.stringify(body).includes("never-return-this-connector"));
   });
+  it("an owner's fire replaces their saved login, but work a bot started cannot", async () => {
+    const owner = "RELOGIN_OWNER";
+    const later = await capFor(owner, undefined, {
+      internalAudience: true,
+      personAuthority: true,
+      threadRef: "cron:relogin:fire:1",
+    });
+    const save = (secret: string, cap: string) => post("/v1/keychain/credentials", { service: "gh", secret }, cap);
+    const { credential } = (await (await save("first", later)).json()) as any;
+    const secret = () => built.keychain!.readOwnSecret(owner, credential.id);
+
+    assert.equal((await save("swapped", await capFor(owner, undefined, { botActor: true }))).status, 403);
+    assert.equal(await secret(), "first");
+    assert.equal((await save("relogin", later)).status, 200);
+    assert.equal(await secret(), "relogin");
+    const ended = await capFor(owner, undefined, { ...liveRunClaims(owner), runId: "ended-run" });
+    assert.equal((await save("after the turn", ended)).status, 200);
+    assert.equal(await secret(), "after the turn");
+  });
+
+  it("a credential's writer lease admits one holder until it is released or ends", async () => {
+    const owner = "LEASE_OWNER";
+    const cap = await capFor(owner);
+    const { credential } = (await (
+      await post("/v1/keychain/credentials", { service: "kernel-profile", envKey: "KERNEL_PROFILE", secret: "p" }, cap)
+    ).json()) as any;
+    const path = `/v1/keychain/credentials/${credential.id}/writer`;
+    const claim = async (holder: string, until = Date.now() + 60_000, as = cap) =>
+      (await post(path, { holder, until }, as)).status;
+    const release = async (holder: string) =>
+      (await fetch(`${base}${path}?holder=${holder}`, { method: "DELETE", headers: { "x-agent-capability": cap } }))
+        .status;
+
+    assert.equal(await claim("a"), 200);
+    assert.equal(await claim("b"), 409);
+    assert.equal(await claim("b", undefined, await capFor("U2")), 404);
+    assert.equal(await release("b"), 409);
+    assert.equal(await claim("b"), 409);
+    assert.equal(await release("a"), 200);
+    assert.equal(await claim("b", Date.now() - 1), 200);
+    assert.equal(await claim("c"), 200);
+  });
 });
 
 function channelTurn(
@@ -1396,7 +1450,7 @@ test("turn e2e: prompt lists exact handles and keychain env credentials are neve
   const system = (reply?: string) => (reply ?? "").split("<environment>")[0];
   assert.equal(system(unchanged.reply), system(sys2.reply));
 
-  await selectDefaultSandbox(built, "U_OWNER", "personal:U_OWNER");
+  await selectDefaultSandbox(built, "U_OWNER", personalScope("U_OWNER"));
   mark = fakeSprites.execScripts().length;
   const dm: TurnRequest = {
     surface: "test",
@@ -1498,7 +1552,7 @@ test("Composio keys remain backend-only across all materialization paths includi
     });
     assert.deepEqual(await k.materializeOwn("U1"), []);
     assert.deepEqual(await k.materializeStanding("channel:C1"), []);
-    await assert.rejects(k.materializeOwnById("U1", c.id, "personal:U1"), /keys stay in the backend/);
+    await assert.rejects(k.materializeOwnById("U1", c.id, personalScope("U1")), /keys stay in the backend/);
     await assert.rejects(materializeGrant(k, grant.id, "channel:C1", "U1"), /keys stay in the backend/);
     assert.equal(await k.composioKey("U1", c.id), "project-key");
     assert.equal(await k.composioKey("U2", c.id), null);
@@ -1526,7 +1580,7 @@ test("manifest timestamps stay stable until credentials and pending asks actuall
   const manifest = async () =>
     renderKeychainManifest(
       {
-        scopeId: "personal:U1",
+        scopeId: personalScope("U1"),
         conversationKind: "dm",
         actorId: "U1",
         members: [{ id: "U1" }],
@@ -1558,11 +1612,11 @@ test("manifest timestamps stay stable until credentials and pending asks actuall
   );
   now = expiresAt;
   assert.doesNotMatch(await manifest(), /; expired/);
-  await k.materializeOwnById("U1", credential.id, "personal:U1");
+  await k.materializeOwnById("U1", credential.id, personalScope("U1"));
   now++;
   assert.match(await manifest(), /; expired/);
   await assert.rejects(
-    k.materializeOwnById("U1", credential.id, "personal:U1"),
+    k.materializeOwnById("U1", credential.id, personalScope("U1")),
     (e: KeychainError) => e.status === 410,
   );
 });
@@ -1599,7 +1653,7 @@ test("manifest inventories are canonical across discovery order without mutating
     });
   }
   const input: Parameters<typeof renderKeychainManifest>[0] = {
-    scopeId: "personal:U1",
+    scopeId: personalScope("U1"),
     conversationKind: "dm",
     actorId: "U1",
     members: [{ id: "U2" }, { id: "U1" }],
@@ -1670,7 +1724,7 @@ test("manifest merges credential representations without conflating login identi
   const input: Parameters<typeof renderKeychainManifest>[0] = {
     scopeId: "channel:C1",
     conversationKind: "channel",
-    openSpeakerKeychain: true,
+    openOwnerKeychain: true,
     actorId: "alice@example.com",
     members: [{ id: "alice@example.com", displayName: "Alice" }],
     entriesByOwner: new Map([["alice@example.com", [first, second]]]),
@@ -1747,7 +1801,7 @@ test("granted connector keeps account and refresh semantics when owner is absent
 
 test("a connector whose refresh was rejected shows the provider's error, not just expired", () => {
   const rendered = renderKeychainManifest({
-    scopeId: "personal:U1",
+    scopeId: personalScope("U1"),
     conversationKind: "dm",
     actorId: "U1",
     members: [{ id: "U1" }],

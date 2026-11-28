@@ -6,15 +6,16 @@ import { collectNamedOutbound, parseOutboundFiles, type ArtifactRegistration } f
 import type { SandboxHandle } from "../../sandbox/sandbox.ts";
 import {
   accessConversationSandbox,
-  assertBotMayUseComputer,
   BotComputerRefusedError,
   botMayUseComputers,
+  defaultComputer,
   SandboxAccessError,
   type SandboxResource,
 } from "../../sandbox/sandbox-resources.ts";
 import { resolveEnvironmentId } from "../../environments/environment-store.ts";
 import { errMessage, swallowAs } from "../../util/errors.ts";
 import { scopeId, type OutgoingAttachment } from "../../types.ts";
+import { isOwnScopeBotWork } from "../../resolution/context-filter.ts";
 
 type ReachBody = {
   recipient?: unknown;
@@ -135,12 +136,6 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
   if (files.length) {
     const { sandbox, blobTransfer } = deps;
     const needsSandbox = files.some((f) => typeof f === "string");
-    if (!blobTransfer || (needsSandbox && !sandbox) || (requestedSandboxId && !deps.sandboxResources)) {
-      return sendJson(res, 501, {
-        error: "not_configured",
-        message: "file attachments aren't available on this server — the sandbox/blob store isn't wired",
-      });
-    }
     const pre = await app.resolveReachTarget(
       {
         ...(typeof b.recipient === "string" ? { recipient: b.recipient } : {}),
@@ -168,7 +163,7 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
           createdInScope: capability.scopeId,
           seed: `reach:${randomUUID()}`,
           onError: (e) =>
-            deps.errors?.record(
+            deps.errors.record(
               tenantOf(ctx),
               {
                 category: "file_store",
@@ -209,7 +204,7 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
       }
     } else if (needsSandbox) {
       try {
-        await assertBotMayUseComputer(deps.sandboxResources, envScope, undefined, botMayUse);
+        resource = await defaultComputer(deps.sandboxResources, envScope, botMayUse);
       } catch (e) {
         if (!(e instanceof SandboxAccessError)) throw e;
         return sendJson(res, 403, { error: "forbidden", message: e.message });
@@ -224,7 +219,7 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
         : sandbox!.provision(envScope));
     try {
       const r = await collectNamedOutbound(sandbox, handle, files, blobTransfer, register, [], (id) =>
-        app.openFileForViewer(tenantOf(ctx), id, capability.actorId),
+        app.openFileForViewer(tenantOf(ctx), id, capability.actorId, isOwnScopeBotWork(capability)),
       );
       const bad = [
         ...r.missing.map((p) => `${p} (not found)`),
@@ -262,6 +257,10 @@ async function reachNow(ctx: ApiCtx): Promise<void> {
     ...(attachments?.length ? { attachments } : {}),
     ...(typeof b.unfurlLinks === "boolean" ? { unfurlLinks: b.unfurlLinks } : {}),
     ...(capability.destination ? { currentDestination: capability.destination } : {}),
+    turn: {
+      ...(capability.surface ? { surface: capability.surface } : {}),
+      liveReplies: capability.liveReplies === true,
+    },
   });
   if (!result.ok) {
     return sendJson(res, result.status, {

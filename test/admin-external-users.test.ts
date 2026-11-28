@@ -10,15 +10,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { createInsecureTestServer, createServer } from "../src/api/server.ts";
-import { buildApp } from "./support/build-app.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { INVITE_EMAIL_NOT_CONFIGURED, renderInviteEmail } from "../src/admin/invite-email.ts";
 import type { Mailer } from "../plugins/chassis/src/resend.ts";
 import { adminStatusFromGrants } from "../src/admin/admin-service.ts";
 import { coreEmailAdmission, coreEmailAllowed } from "../plugins/chassis/src/external-members.ts";
 import { mintCapabilityToken, CAPABILITY_TTL_MS, CONTROL_PLANE_AUD } from "../src/auth/capability-token.ts";
-import { scopeId, type TurnRequest } from "../src/types.ts";
+import { scopeId, type TurnRequest, personalScope } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
 import { testTenant as tenant } from "./support/test-tenant.ts";
+import { liveRunClaims, liveRunStore } from "./support/live-run.ts";
 
 const ALICE = "admin-alice@default-org";
 const NOBODY = "user-uma@default-org";
@@ -53,25 +54,17 @@ function start(
     }),
   );
   const deps = {
-    admin: built.admin,
-    sessions: built.sessions,
-    auditLog: built.auditLog,
-    identity: built.identity,
-    directory: built.directory,
-    config: built.config,
+    ...testCore(built),
     portalUrl: PORTAL,
     portalIdentitySecret: SECRET,
-    replayDedupe: { durable: true, claim: built.replayDedupe!.claim.bind(built.replayDedupe!) },
+    replayDedupe: { durable: true, claim: built.replayDedupe.claim.bind(built.replayDedupe) },
     brandingDefault: { selfLabel: "Acme Bot" },
     ...(opts.mailer ? { inviteMailer: opts.mailer } : {}),
     ...(opts.emailAuthDomain ? { emailAuthDomain: opts.emailAuthDomain } : {}),
     ...(opts.emailAuthPrincipals ? { emailAuthPrincipals: opts.emailAuthPrincipals } : {}),
   };
   const server = opts.signed
-    ? createServer(built.app, {
-        ...deps,
-        signingSecret: SECRET,
-      })
+    ? createServer(built.app, { ...deps, signingSecret: SECRET, runs: liveRunStore() })
     : createInsecureTestServer(built.app, deps);
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -95,7 +88,7 @@ const capFor = (actorId: string) =>
       actorId,
       scopeId: scopeId("personal", actorId),
       aud: CONTROL_PLANE_AUD,
-      liveActor: true,
+      ...liveRunClaims(actorId),
       exp: Date.now() + CAPABILITY_TTL_MS,
     },
     SECRET,
@@ -139,7 +132,7 @@ test("inviting an external user stores the record, lists it as active, audits, a
     assert.equal(d.member.expiresAt, Date.parse(expiresAt));
     assert.equal(d.emailSent, false);
     assert.equal(d.emailProblem, INVITE_EMAIL_NOT_CONFIGURED);
-    assert.equal(d.signInUrl, `${PORTAL}/auth/login`);
+    assert.equal(new URL(d.signInUrl).pathname, "/auth/invite");
 
     const list = await roster(s.base);
     assert.deepEqual(list.inviteEmail, {
@@ -156,6 +149,7 @@ test("inviting an external user stores the record, lists it as active, audits, a
     const updated: any = await again.json();
     assert.equal(updated.created, false);
     assert.equal(updated.member.createdAt, d.member.createdAt);
+    assert.equal(updated.member.inviteId, d.member.inviteId, "an update keeps the emailed link valid");
     assert.equal(updated.emailSent, false);
     assert.equal(updated.emailProblem, undefined, "an update does not retry the invitation email");
 
@@ -269,6 +263,9 @@ test("an address that already belongs to an org member cannot be invited", async
     assert.deepEqual((await roster(s.base)).externalUsers, []);
 
     assert.equal((await invite(s.base, { email: "pat@partner.example", expiresAt })).status, 200);
+    await s.built.directory.replace([{ principalId: "pat@partner.example", displayName: "Pat", type: "internal" }]);
+    const resend = await invite(s.base, { email: "pat@partner.example", expiresAt, resendInvite: true });
+    assert.equal(resend.status, 200, "an invited guest synced into the directory can still be re-invited");
     await s.built.admin.createGrant(tenant, alice, {
       principalId: "pat@partner.example",
       role: "org_admin",
@@ -353,7 +350,7 @@ test("invite validation: past expiry, missing expiry, bad email, and bad role ar
       { email: "a@b.example" },
       { email: "a@b.example", expiresAt: "not a date" },
       { email: "not-an-email", expiresAt: Date.now() + DAY_MS },
-      { email: "a@b.example", role: "owner", expiresAt: Date.now() + DAY_MS },
+      { email: "a@b.example", role: "superuser", expiresAt: Date.now() + DAY_MS },
     ];
     for (const body of cases) {
       const r = await invite(s.base, body);
@@ -380,7 +377,7 @@ test("with a mailer the invitation goes out carrying the sign-in URL and brand; 
     assert.equal(ok.sent.length, 1);
     assert.equal(ok.sent[0]!.to, "pat@partner.example");
     assert.match(ok.sent[0]!.subject, /invited to Acme Bot/);
-    assert.ok(ok.sent[0]!.text.includes(`${PORTAL}/auth/login`));
+    assert.ok(ok.sent[0]!.text.includes(`${PORTAL}/auth/invite#token=`));
     assert.match(ok.sent[0]!.text, /admin-alice/);
     assert.match(ok.sent[0]!.html, /Acme Bot/);
     assert.equal((await roster(s.base)).inviteEmail.configured, true);
@@ -414,7 +411,7 @@ test("with a mailer the invitation goes out carrying the sign-in URL and brand; 
     assert.equal(r.ok, true);
     assert.equal(r.emailSent, false);
     assert.match(r.emailProblem, /HTTP 403 domain not verified/);
-    assert.equal(r.signInUrl, `${PORTAL}/auth/login`);
+    assert.equal(new URL(r.signInUrl).pathname, "/auth/invite");
     assert.equal(f.built.identity.externalMember("sam@partner.example")?.role, "member");
   } finally {
     await f.close();
@@ -444,7 +441,9 @@ test("an agent token may invite a member but never grant, demote, or revoke an o
 
     const member = await invite(s.base, { email: "pat@partner.example", expiresAt }, cap);
     assert.equal(member.status, 200);
-    assert.equal(((await member.json()) as any).member.invitedBy, "admin-alice");
+    const invited: any = await member.json();
+    assert.equal(invited.member.invitedBy, "admin-alice");
+    assert.equal(invited.signInUrl, `${PORTAL}/auth/login`, "an agent never receives a sign-in link");
 
     const promote = await invite(s.base, { email: "boss@partner.example", role: "org_admin", expiresAt }, cap);
     assert.equal(promote.status, 403);
@@ -560,7 +559,7 @@ test("the directory resolves participants without loading every participant row"
   const s = start();
   t.after(s.close);
   for (const thread of ["first", "second"]) {
-    const session = await s.built.sessions.getOrCreateByThread(thread, "dm", "personal:alice");
+    const session = await s.built.sessions.getOrCreateByThread(thread, "dm", personalScope("alice"));
     await s.built.sessions.addParticipant(session.id, "alice");
     await s.built.sessions.addParticipant(session.id, "inactive");
   }
@@ -714,7 +713,7 @@ test("invitation links work without email delivery and are single use, scoped, a
       body: JSON.stringify({ token }),
     });
   const issue = async () => {
-    const r = await inviteTeammate(s.base, { email: "qa@corp.example" });
+    const r = await invite(s.base, { email: "qa@corp.example", expiresAt: Date.now() + DAY_MS });
     assert.equal(r.status, 200);
     const data: any = await r.json();
     assert.equal(data.emailSent, false);
@@ -764,7 +763,7 @@ test("invitation redemption requires source authentication before consuming a va
     });
     const token = await mintSignedPayload(
       {
-        purpose: "teammate-invite",
+        purpose: "invite",
         org: ORG,
         aud: PORTAL,
         email,

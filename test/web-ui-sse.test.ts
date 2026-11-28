@@ -8,12 +8,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { createServer } from "../src/api/server.ts";
-import { buildApp } from "./support/build-app.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 import { testDatabaseUrl } from "./support/test-database.ts";
 import { configureCommandRules } from "./support/command-rules.ts";
 import { browserSessionCookie, browserSessionDeps } from "./support/browser-session.ts";
+import { personalScope } from "../src/types.ts";
 
 const SECRET = "core-signing-secret".repeat(3);
 
@@ -21,10 +22,10 @@ const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "webui-s
 built.runtime.start();
 await configureCommandRules(built.config);
 const core = createServer(built.app, {
+  ...testCore(built),
   ...browserSessionDeps,
   replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
   signingSecret: SECRET,
-  webhookReceiver: built.webhookReceiver,
 });
 core.listen(0);
 const corePort = (core.address() as AddressInfo).port;
@@ -95,8 +96,8 @@ test("SSE streams partial frames then a terminal done frame carrying the reply",
 });
 
 test("SSE relays tool activity frames and folds them into the done frame", async () => {
-  const computer = await built.sandboxResources.create("alice", "personal:alice", "sprites", "default");
-  await built.sandboxResources.setDefault("alice", "personal:alice", computer.id);
+  const computer = await built.sandboxResources.create("alice", personalScope("alice"), "sprites", "default");
+  await built.sandboxResources.setDefault("alice", personalScope("alice"), computer.id);
   const submit = (await (
     await fetch(
       `${coreBase}/api/turn`,
@@ -189,7 +190,7 @@ test("active run lookup is cleared after the events stream reaches a terminal fr
   assert.equal(active.run, null);
 });
 
-test("web command approval pause is durable and blocks fresh input for the thread", async () => {
+test("web command approval pause is durable and doesn't hold up fresh input for the thread", async () => {
   const threadRef = `web:alice:${randomUUID()}`;
   const submit = (await (
     await fetch(
@@ -214,14 +215,14 @@ test("web command approval pause is durable and blocks fresh input for the threa
   const requestId = doneData.result?.pendingApprovals?.[0]?.requestId;
   assert.ok(requestId);
 
-  const blocked = await fetch(
+  const followUp = await fetch(
     `${coreBase}/api/turn`,
     asUser("alice", { method: "POST", body: JSON.stringify({ text: "can you keep going?", threadRef }) }),
   );
-  assert.equal(blocked.status, 200);
-  const blockedBody = (await blocked.json()) as { status?: string; runId?: string };
-  assert.equal(blockedBody.status, "pending_approval");
-  assert.equal(blockedBody.runId, undefined);
+  assert.equal(followUp.status, 202);
+  const followUpRun = ((await followUp.json()) as { runId?: string }).runId;
+  assert.ok(followUpRun, "the follow-up runs instead of bouncing off the card");
+  await built.runs.waitFor(followUpRun, 10_000);
 
   const denied = await fetch(
     `${coreBase}/api/approvals/${encodeURIComponent(requestId)}`,

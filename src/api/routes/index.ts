@@ -11,8 +11,9 @@ import { loopIngressRoutes, loopIngressRawRoutes } from "./loop-ingress.ts";
 import { sendJson } from "../http.ts";
 import { type ApiCtx, type BaseCtx, type Route } from "./route.ts";
 import { connectorRawRoutes, connectorRoutes } from "./connectors.ts";
-import { deploymentRawRoutes, deploymentRoutes } from "./deployments.ts";
-import { deploymentSharingRoutes } from "./deployment-sharing.ts";
+import { appRawRoutes, appRoutes } from "./apps.ts";
+import { appSharingRoutes } from "./app-sharing.ts";
+import { sharingRoutes } from "./sharing.ts";
 import { blobRoutes, browserUploadRoutes } from "./blobs.ts";
 import { webhookRawRoutes, webhookRoutes } from "./webhooks.ts";
 import { runEventRoutes } from "./run-events.ts";
@@ -39,6 +40,8 @@ import { directoryRoutes } from "./directory.ts";
 import { contextRoutes } from "./context.ts";
 import { pinRoutes } from "./pins.ts";
 import { uiCanvasRoutes } from "./ui-canvas.ts";
+import { desktopCallRoutes } from "./desktop-calls.ts";
+import { desktopDownloadRoutes } from "./desktop-download.ts";
 import { surfaceCacheRoutes } from "./surface-cache.ts";
 import { environmentRoutes } from "./environments.ts";
 import { emojiRoutes } from "./emoji.ts";
@@ -47,7 +50,7 @@ import { contextPolicyRoutes } from "./context-policy.ts";
 import { deploymentLayerRoutes } from "./deployment-layer.ts";
 import { egressAuditRoutes } from "./egress-audit.ts";
 import { slackEventRawRoutes } from "./slack-events.ts";
-import { partnerChatEventRawRoutes } from "./partner-chat-events.ts";
+import { genericChatEventRawRoutes } from "./generic-chat-events.ts";
 import { authBrokerRoutes } from "./auth-broker.ts";
 import { inboxRoutes } from "./inbox.ts";
 import { loopItemRoutes } from "./loop-items.ts";
@@ -81,7 +84,7 @@ export const rawRoutes: ReadonlyArray<Route<BaseCtx>> = [
       });
       try {
         await Promise.race([
-          Promise.resolve().then(() => inBootTenant(bootTenant(), () => deps.checkReadiness?.(controller.signal))),
+          Promise.resolve().then(() => inBootTenant(bootTenant(), () => deps.checkReadiness(controller.signal))),
           deadline,
         ]);
         sendJson(res, 200, { ok: true });
@@ -93,11 +96,11 @@ export const rawRoutes: ReadonlyArray<Route<BaseCtx>> = [
     },
   },
   ...slackEventRawRoutes,
-  ...partnerChatEventRawRoutes,
+  ...genericChatEventRawRoutes,
   { method: "GET", path: "/v1/spend/export", auth: "public", handle: spendExport },
   { match: (_m, p) => p.startsWith(GIT_HTTP_BROKER_PREFIX), auth: { aud: "credential-broker" }, handle: brokerGitHttp },
   ...connectorRawRoutes,
-  ...deploymentRawRoutes,
+  ...appRawRoutes,
   ...blobRoutes,
   ...webhookRawRoutes,
   ...loopIngressRawRoutes,
@@ -143,9 +146,9 @@ export const apiRoutes: ReadonlyArray<Route<ApiCtx>> = [
   ...composioProxyRoutes,
   ...adminRoutes,
   ...skillPackRoutes,
+  ...fileUploadRoutes,
   ...fileContentRoutes,
   ...surfaceRoutes,
-  ...fileUploadRoutes,
   ...projectRoutes,
   ...contextPolicyRoutes,
   ...reachRoutes,
@@ -154,12 +157,15 @@ export const apiRoutes: ReadonlyArray<Route<ApiCtx>> = [
   ...contextRoutes,
   ...pinRoutes,
   ...uiCanvasRoutes,
+  ...desktopCallRoutes,
+  ...desktopDownloadRoutes,
   ...surfaceCacheRoutes,
   ...environmentRoutes,
   ...emojiRoutes,
   ...inboxRoutes,
-  ...deploymentRoutes,
-  ...deploymentSharingRoutes,
+  ...appRoutes,
+  ...appSharingRoutes,
+  ...sharingRoutes,
   ...egressAuditRoutes,
   ...authBrokerRoutes,
   ...userModelAuthRoutes,

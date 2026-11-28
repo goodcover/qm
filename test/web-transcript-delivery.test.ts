@@ -15,9 +15,10 @@ import { createPostgresSessionStore } from "../src/sessions/postgres-session-sto
 import { testDatabaseUrl } from "./support/test-database.ts";
 import { randomUUID } from "node:crypto";
 import { createPostgresRunStore } from "../src/runs/postgres-run-store.ts";
+import { personalScope } from "../src/types.ts";
 
 const THREAD = "web:alice@example.com:conv-1";
-const SCOPE = "personal:alice@example.com" as ScopeId;
+const SCOPE = personalScope("alice@example.com") as ScopeId;
 
 const cronProvenance = (over: Partial<DeliveryProvenance> = {}): DeliveryProvenance => ({
   trigger: "cron",
@@ -26,6 +27,7 @@ const cronProvenance = (over: Partial<DeliveryProvenance> = {}): DeliveryProvena
   sourceScopeId: SCOPE,
   sourceThreadRef: "agent:main:cron:c1",
   sourceSessionId: "cron-session",
+  sourceId: "c1",
   ...over,
 });
 
@@ -74,7 +76,7 @@ test("enqueue stays a plain insert; the drain writes the text durably before the
         variant: null,
         text: "Reminder: standup in 10 minutes",
         turnId: drained[0]!.id,
-        body: { via: "cron" },
+        body: { via: "cron", sourceId: "c1" },
       },
     ],
   );
@@ -82,6 +84,50 @@ test("enqueue stays a plain insert; the drain writes the text durably before the
   assert.equal(messages.at(-1)!.role, "user");
   assert.match(JSON.stringify(messages), /<message from=\\"agent\\" via=\\"cron\\">Reminder: standup in 10 minutes/);
   assert.doesNotMatch(JSON.stringify(messages), /toolCall|toolResult/);
+});
+
+test("a delivered post records the source's title and the id of the cron or webhook that sent it", async () => {
+  const { sessions, deliveries } = wired();
+  const session = await webSession(sessions);
+
+  await deliveries.enqueue({
+    destination: webDestination(),
+    text: "digest",
+    idempotencyKey: "agent:main:cron:c1:150",
+    provenance: cronProvenance({ fireKey: "agent:main:cron:c1:150", sourceTitle: " Gmail unread digest " }),
+  });
+  await deliveries.enqueue({
+    destination: webDestination(),
+    text: "hook fired",
+    idempotencyKey: "webhook:w1:1",
+    provenance: cronProvenance({
+      trigger: "webhook",
+      surface: "webhook",
+      fireKey: "webhook:w1:1",
+      sourceThreadRef: "webhook:w1:1",
+      sourceId: "w1",
+    }),
+  });
+  await deliveries.enqueue({
+    destination: webDestination(),
+    text: "monitor fired",
+    idempotencyKey: "monitor:m1:1",
+    provenance: cronProvenance({
+      trigger: "monitor",
+      surface: "monitor",
+      fireKey: "monitor:m1:1",
+      sourceThreadRef: "monitor:m1",
+      sourceId: undefined,
+    }),
+  });
+  await deliveries.pending("web");
+
+  const bodies = (await sessions.getItems(session.id)).map((e) => [e.text, e.body]);
+  assert.deepEqual(bodies.sort(), [
+    ["digest", { via: "cron", sourceTitle: "Gmail unread digest", sourceId: "c1" }],
+    ["hook fired", { via: "webhook", sourceId: "w1" }],
+    ["monitor fired", { via: "monitor" }],
+  ]);
 });
 
 test("the recorded entry renders through the transcript source", async () => {
@@ -127,12 +173,12 @@ test("a failed transcript write converges on retry: one entry", async () => {
   let failNextAppend = true;
   const flaky = {
     ...sessions,
-    appendMany: async (...args: Parameters<SessionStore["appendMany"]>) => {
+    appendDelivery: async (...args: Parameters<SessionStore["appendDelivery"]>) => {
       if (failNextAppend) {
         failNextAppend = false;
         throw new Error("transient append failure");
       }
-      return sessions.appendMany(...args);
+      return sessions.appendDelivery(...args);
     },
   };
   const inner = createDeliveryStore();
@@ -431,6 +477,8 @@ test("a delivery marks the web conversation unread for its participant", async (
   assert.equal((await sessions.getForParticipant(session.id, "alice@example.com"))!.unread, true);
 });
 
+const sentAsAlice = { ts: "123.789", name: "Alice", speakerId: "alice@example.com" };
+
 test("Slack send receipts survive a restart, retry a busy session, and collapse against the Slack event", async () => {
   const { sessions, inner, deliveries, runs } = wired();
   const session = await webSession(sessions, "dm:D123");
@@ -438,7 +486,7 @@ test("Slack send receipts survive a restart, retry a busy session, and collapse 
   const input = {
     destination: {
       ...webDestination("dm:D123"),
-      webTranscript: { kind: "slack_reply" as const, sessionId: session.id, ts: "123.789", name: "Alice" },
+      webTranscript: { kind: "slack_reply" as const, sessionId: session.id, ...sentAsAlice },
     },
     text: "Sent as Alice",
     idempotencyKey: "slack-reply:session:D123:123.789",
@@ -468,15 +516,30 @@ test("Slack send receipts survive a restart, retry a busy session, and collapse 
   assert.equal(visible[0]!.body.slackReplyReceipt, undefined);
 });
 
-test("Slack send receipts are recorded immediately without a listener and skip an already recorded event", async () => {
-  const { sessions, deliveries } = wired();
+test("concurrent Slack receipt writers record one item and preserve distinct equal messages", async () => {
+  const { sessions, inner, runs } = wired();
   const session = await webSession(sessions, "dm:D123");
-  const destination: Destination = {
-    ...webDestination("dm:D123"),
-    webTranscript: { kind: "slack_reply", sessionId: session.id, ts: "123.789", name: "Alice" },
-  };
-  await deliveries.enqueue({ destination, text: "Hello", idempotencyKey: "send-1" });
-  assert.equal((await sessions.getItems(session.id)).length, 1);
-  await deliveries.enqueue({ destination, text: "Hello", idempotencyKey: "send-2" });
-  assert.equal((await sessions.getItems(session.id)).length, 1);
+  const writers = Array.from({ length: 4 }, () => withWebTranscriptDeliveries(inner, sessions, runs));
+  for (const ts of ["123.100", "123.200"]) {
+    await Promise.all(
+      writers.map((writer) =>
+        writer.enqueue({
+          destination: {
+            ...webDestination("dm:D123"),
+            webTranscript: { kind: "slack_reply", sessionId: session.id, ...sentAsAlice, ts },
+          },
+          text: "App test!",
+          idempotencyKey: `slack-reply:${session.id}:D123:${ts}`,
+        }),
+      ),
+    );
+  }
+  const items = await sessions.getItems(session.id);
+  assert.deepEqual(
+    items.map((item) => [item.kind, item.text, item.externalId, item.body.speakerId]),
+    [
+      ["UserMessage", "App test!", "123.100", "alice@example.com"],
+      ["UserMessage", "App test!", "123.200", "alice@example.com"],
+    ],
+  );
 });

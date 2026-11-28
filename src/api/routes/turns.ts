@@ -1,5 +1,5 @@
 import { fromJSONSchema, z, ZodObject } from "zod";
-import type { ClientToolDeclaration, SurfaceBriefing, TurnOrigin, TurnRequest } from "../../types.ts";
+import type { ClientToolDeclaration, SurfaceBriefing, TurnRequest } from "../../types.ts";
 import { promptText } from "../../util/text.ts";
 import { samePerson } from "../../directory/person.ts";
 import { isTerminal } from "../../runs/run-store.ts";
@@ -22,6 +22,7 @@ function renderSurfaceBriefing(surface: SurfaceBriefing): string {
 function isTurnRequest(body: unknown): body is TurnRequest {
   return (
     isObj(body) &&
+    typeof body.surface === "string" &&
     typeof body.text === "string" &&
     isObj(body.actor) &&
     typeof body.actor.externalId === "string" &&
@@ -80,8 +81,10 @@ const surfaceBriefingSchema = z.object({
   instructions: z.string().max(8_000).optional(),
 });
 
-const clientResultSchema = z.object({
-  callId: z.string().min(1).max(256),
+export const CLIENT_RESULT_MAX_BODY_BYTES = 6_000_000;
+
+export const clientResultSchema = z.object({
+  callId: z.string().min(1),
   result: z.object({
     content: z.string(),
     structured: z.unknown().optional(),
@@ -98,38 +101,12 @@ const clientResultSchema = z.object({
   }),
 });
 
-function zodMessage(field: string, error: z.ZodError): string {
+export function zodMessage(field: string, error: z.ZodError): string {
   const issue = error.issues[0]!;
   return `${[field, ...issue.path.map(String)].join(".")}: ${issue.message}`;
 }
 
-function publicOrigin(origin: TurnOrigin | undefined): TurnOrigin | undefined {
-  if (origin?.kind !== "automation") return origin;
-  const { useOwnerKeychain: _internalOnly, ownerFire: _fireOnly, ...safe } = origin;
-  return safe;
-}
-
 function sanitizedTurnRequest(body: TurnRequest): { request: TurnRequest } | { error: string } {
-  if (body.deliveryWebhook !== undefined) {
-    const parsed = z
-      .object({
-        binding: z.uuid(),
-        url: z
-          .url({ protocol: /^https?$/ })
-          .refine((u) => u.startsWith("https:") || ["localhost", "127.0.0.1", "[::1]"].includes(new URL(u).hostname)),
-      })
-      .strict()
-      .safeParse(body.deliveryWebhook);
-    if (
-      !parsed.success ||
-      body.surfaceTools ||
-      body.surface !== "web" ||
-      body.conversation.kind !== "dm" ||
-      body.deliveryCandidates?.length ||
-      body.deliveryTarget !== body.conversation.threadRef
-    )
-      return { error: "invalid delivery webhook" };
-  }
   const {
     surfaceOrigin: _surfaceOrigin,
     spawned: _spawned,
@@ -140,7 +117,6 @@ function sanitizedTurnRequest(body: TurnRequest): { request: TurnRequest } | { e
   } = body;
   if (typeof safeBody.idempotencyKey === "string" && safeBody.idempotencyKey.startsWith("slack:"))
     return { error: "idempotencyKey must not use the reserved slack: prefix" };
-  const origin = publicOrigin(safeBody.origin);
   const { clientTools: rawClientTools, surfaceBriefing: rawSurfaceBriefing, ...rest } = safeBody;
   if (!z.enum(["steer", "queue"]).optional().safeParse(rest.midTurn).success)
     return { error: "midTurn must be steer or queue" };
@@ -154,6 +130,7 @@ function sanitizedTurnRequest(body: TurnRequest): { request: TurnRequest } | { e
     if (!parsed.success) return { error: zodMessage("clientTools", parsed.error) };
     clientTools = parsed.data;
   }
+  const { hostIds: _hostIds, ...callerGateway } = rest.gatewayContext ?? {};
   let conversationHeader = rest.conversationHeader;
   if (rawSurfaceBriefing !== undefined) {
     const parsed = surfaceBriefingSchema.safeParse(rawSurfaceBriefing);
@@ -163,8 +140,8 @@ function sanitizedTurnRequest(body: TurnRequest): { request: TurnRequest } | { e
   return {
     request: {
       ...rest,
+      ...(rest.gatewayContext ? { gatewayContext: callerGateway } : {}),
       ...(conversationHeader ? { conversationHeader } : {}),
-      ...(origin ? { origin } : {}),
       ...(clientTools?.length ? { clientTools } : {}),
     },
   };
@@ -217,9 +194,6 @@ export async function postRunSignal(ctx: ApiCtx): Promise<void> {
     return sendJson(res, 400, { error: "bad_request", message: "kind must be abort, steer or client_result" });
   }
   if (kind === "client_result") {
-    const run = await ctx.deps.runs?.get(id);
-    if (run?.request.desktopClientId && (!isObj(body) || body.desktopClientId !== run.request.desktopClientId))
-      return sendJson(res, 403, { error: "wrong_desktop_client" });
     const parsed = clientResultSchema.safeParse(body);
     if (!parsed.success)
       return sendJson(res, 400, { error: "bad_request", message: zodMessage("client_result", parsed.error) });
@@ -232,6 +206,7 @@ export async function postRunSignal(ctx: ApiCtx): Promise<void> {
   const queuedRunId = isObj(body) && typeof body.queuedRunId === "string" ? body.queuedRunId : undefined;
   const ts = isObj(body) && typeof body.ts === "string" && body.ts ? body.ts : undefined;
   const tree = kind === "abort" && isObj(body) && body.tree === true;
+  const remark = kind === "steer" && isObj(body) && body.remark === true;
   let request: TurnRequest | undefined;
   if (isObj(body) && body.request !== undefined) {
     if (!isTurnRequest(body.request)) {
@@ -253,6 +228,7 @@ export async function postRunSignal(ctx: ApiCtx): Promise<void> {
       ...(request ? { request } : {}),
       ...(queuedRunId ? { queuedRunId } : {}),
       ...(tree ? { tree } : {}),
+      ...(remark ? { remark } : {}),
     },
     actor?.p,
   );
@@ -322,8 +298,10 @@ async function ackDelivery(ctx: ApiCtx): Promise<void> {
     isObj(body) && typeof body.slackApiMs === "number" && Number.isFinite(body.slackApiMs) && body.slackApiMs >= 0
       ? body.slackApiMs
       : undefined;
+  const messageTs =
+    isObj(body) && typeof body.messageTs === "string" && body.messageTs.trim() ? body.messageTs : undefined;
   if (recipientThreadRef) await app.recordPrincipalDelivery(id, recipientThreadRef);
-  await app.ackDelivery(id, slackApiMs);
+  await app.ackDelivery(id, slackApiMs, messageTs);
   return sendJson(res, 200, { ok: true });
 }
 
@@ -346,11 +324,17 @@ export const turnRoutes: ReadonlyArray<Route<ApiCtx>> = [
     auth: "source",
     handle: postRunDeliveryState,
   },
-  { method: "POST", path: "/v1/runs/:id/signal", auth: "source", maxBodyBytes: 6_000_000, handle: postRunSignal },
+  {
+    method: "POST",
+    path: "/v1/runs/:id/signal",
+    auth: "source",
+    maxBodyBytes: CLIENT_RESULT_MAX_BODY_BYTES,
+    handle: postRunSignal,
+  },
   {
     method: "PATCH",
     path: "/v1/runs/:id/input",
-    browser: true,
+    browser: "self",
     actor: "person",
     auth: "source",
     handle: patchQueuedRun,

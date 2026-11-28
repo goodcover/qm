@@ -5,10 +5,11 @@ import { boundTenant, isTenantId } from "../tenants/context.ts";
 import type { CandidateDestination, Destination, EgressPolicy, Principal, ScopeId } from "../types.ts";
 import { isSystemActor } from "../types.ts";
 import type { SessionOrigin } from "../sessions/session-store.ts";
+import type { UserStore } from "../identity/user-store.ts";
 import { mintSignedPayload, verifySignedPayload } from "./signed-token.ts";
 
 export const CAPABILITY_TTL_MS = 60 * 60_000;
-export const DEPLOYMENT_CREDENTIAL_TTL_MS = 10 * 365 * 24 * 60 * 60_000;
+export const APP_CREDENTIAL_TTL_MS = 10 * 365 * 24 * 60 * 60_000;
 const DEFAULT_SANDBOX_CAPABILITY_TTL_HOURS = 48;
 
 export function parseSandboxCapabilityTtlMs(value: string | undefined): number {
@@ -41,6 +42,16 @@ interface BlobGrant {
   id?: string;
 }
 
+export async function botWorkInPersonsName(
+  users: Pick<UserStore, "resolve"> | undefined,
+  capability: Pick<CapabilityClaims, "actorId" | "botActor">,
+): Promise<boolean> {
+  return (
+    capability.botActor === true &&
+    (await users?.resolve([capability.actorId]))?.get(capability.actorId)?.kind === "person"
+  );
+}
+
 export async function personOrOwningBot(
   caller: Pick<CapabilityClaims, "actorId" | "botActor">,
   owns: () => Promise<boolean>,
@@ -49,6 +60,27 @@ export async function personOrOwningBot(
   return (
     caller.botActor !== true || (!isSystemActor(caller.actorId) && (!record || record.botActor === true) && owns())
   );
+}
+
+export type ActingClaims = Pick<CapabilityClaims, "actorId" | "botActor" | "personAuthority"> & {
+  scopeId?: string;
+};
+
+export type ScopeAuthorizationClaims = Pick<
+  CapabilityClaims,
+  "actorId" | "scopeId" | "scopeVersion" | "botActor" | "internalAudience" | "personAuthority" | "members"
+>;
+
+export function scopeAuthorizationClaims(c: ScopeAuthorizationClaims): ScopeAuthorizationClaims {
+  return {
+    actorId: c.actorId,
+    scopeId: c.scopeId,
+    ...(c.scopeVersion ? { scopeVersion: c.scopeVersion } : {}),
+    ...(c.botActor ? { botActor: true } : {}),
+    ...(c.internalAudience ? { internalAudience: true } : {}),
+    ...(c.personAuthority ? { personAuthority: true } : {}),
+    ...(c.members ? { members: c.members } : {}),
+  };
 }
 
 type BlobTransferClaims = CapabilityClaims & { aud: typeof BLOB_TRANSFER_AUD; blob: BlobGrant };
@@ -71,12 +103,13 @@ export interface CapabilityClaims {
   ownerConnections?: boolean;
   members?: Principal[];
   keychainMembers?: Principal[];
-  privateScope?: boolean;
   egress?: EgressPolicy;
   blob?: BlobGrant;
   drop?: string;
   memory?: { write?: ScopeId; orgWrite?: ScopeId; read: ScopeId[]; notebookOnly?: true };
-  liveActor?: boolean;
+  internalAudience?: boolean;
+  personAuthority?: boolean;
+  ephemeral?: true;
   runId?: string;
   sessionId?: string;
   origin?: SessionOrigin;
@@ -84,11 +117,10 @@ export interface CapabilityClaims {
   runLeaseToken?: string;
   deployment?: string;
   botActor?: boolean;
-  liveAuthor?: boolean;
   actAsActor?: boolean;
-  triggered?: boolean;
   threadRef?: string;
   surface?: string;
+  liveReplies?: boolean;
   exp: number;
 }
 
@@ -167,9 +199,10 @@ export async function verifyCapabilityToken(
   if (claims.credentials !== undefined && !Array.isArray(claims.credentials)) return null;
   if (claims.keychainMembers !== undefined && !Array.isArray(claims.keychainMembers)) return null;
   if (claims.memory !== undefined && !Array.isArray(claims.memory?.read)) return null;
-  if (claims.liveActor !== undefined && typeof claims.liveActor !== "boolean") return null;
+  if (claims.internalAudience !== undefined && typeof claims.internalAudience !== "boolean") return null;
+  if (claims.personAuthority !== undefined && typeof claims.personAuthority !== "boolean") return null;
+  if (claims.liveReplies !== undefined && typeof claims.liveReplies !== "boolean") return null;
   if (claims.botActor !== undefined && typeof claims.botActor !== "boolean") return null;
-  if (claims.liveAuthor !== undefined && typeof claims.liveAuthor !== "boolean") return null;
   if (claims.actAsActor !== undefined && typeof claims.actAsActor !== "boolean") return null;
   if (claims.blob !== undefined && claims.blob?.dir !== "read" && claims.blob?.dir !== "write") return null;
   if (claims.drop !== undefined && typeof claims.drop !== "string") return null;
@@ -205,4 +238,13 @@ export async function verifyBlobTransferCapability(
   if (grant.id !== undefined && (typeof grant.id !== "string" || !BLOB_ID.test(grant.id))) return null;
   if (expected.dir === "read" ? grant.id !== expected.id : grant.id !== undefined) return null;
   return claims as BlobTransferClaims;
+}
+
+export async function asOrgAdmin(
+  admins: { isOrgAdmin?: (principalId: string) => Promise<boolean> },
+  actor: ActingClaims,
+): Promise<boolean> {
+  if (actor.botActor === true) return false;
+  if (actor.scopeId !== undefined && actor.personAuthority !== true) return false;
+  return (await admins.isOrgAdmin?.(actor.actorId)) === true;
 }

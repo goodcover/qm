@@ -5,15 +5,17 @@ import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createInsecureTestServer } from "../src/api/server.ts";
 import type { App } from "../src/api/app.ts";
+import { freePort } from "../scripts/dev/lib/proc.ts";
+import { testCore } from "./support/build-app.ts";
 
 function appWith(endpoint: Record<string, unknown>): App {
   return {
     tenantFor: async () => TEST_TENANT,
-    reachDeployment: async () => ({ status: "ok", endpoint }),
+    reachApp: async () => ({ status: "ok", endpoint }),
   } as unknown as App;
 }
 
-test("/d/ proxy serves the warming page to a browser navigation when the deployment hangs", async () => {
+test("/d/ proxy serves the warming page to a browser navigation when the app hangs", async () => {
   const held: import("node:net").Socket[] = [];
   const upstream = createHttpServer((req) => {
     held.push(req.socket);
@@ -22,6 +24,7 @@ test("/d/ proxy serves the warming page to a browser navigation when the deploym
   const upstreamPort = (upstream.address() as AddressInfo).port;
 
   const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), {
+    ...testCore(),
     deployDialTimeoutMs: 200,
   });
   server.listen(0);
@@ -43,13 +46,10 @@ test("/d/ proxy serves the warming page to a browser navigation when the deploym
   }
 });
 
-test("/d/ proxy serves the warming page to a browser navigation when the deployment refuses connections", async () => {
-  const upstream = createHttpServer(() => {});
-  upstream.listen(0);
-  const upstreamPort = (upstream.address() as AddressInfo).port;
-  await new Promise<void>((r) => upstream.close(() => r()));
+test("/d/ proxy serves the warming page to a browser navigation when the app refuses connections", async () => {
+  const upstreamPort = await freePort();
 
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }));
+  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), testCore());
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   try {
@@ -70,6 +70,7 @@ test("/d/ proxy keeps JSON gateway errors for non-document requests", async () =
   const upstreamPort = (upstream.address() as AddressInfo).port;
 
   const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), {
+    ...testCore(),
     deployDialTimeoutMs: 200,
   });
   server.listen(0);
@@ -103,6 +104,7 @@ test("a recently-healthy upstream keeps the full dial timeout for slow pages", a
   const upstreamPort = (upstream.address() as AddressInfo).port;
 
   const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), {
+    ...testCore(),
     deployDialTimeoutMs: 1000,
   });
   server.listen(0);

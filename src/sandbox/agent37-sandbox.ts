@@ -6,7 +6,13 @@ import { NonRetryableTurnError } from "../core/turn-error.ts";
 import { shq } from "../util/shell.ts";
 import { nonInteractiveShellPrefix } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
-import { createExecExport, createBackendBlobStaging, createExecFileOps, posixJoin } from "./exec-file-ops.ts";
+import {
+  createExecExport,
+  createBackendBlobStaging,
+  createExecFileOps,
+  posixJoin,
+  tempPathBeside,
+} from "./exec-file-ops.ts";
 import {
   ephemeralCredLinkScript,
   ephemeralCredLinkPaths,
@@ -26,6 +32,7 @@ import type {
   Sandbox,
   SandboxHandle,
   TeardownOptions,
+  ImageFor,
 } from "./sandbox.ts";
 import { trimTrailingSlashes } from "../util/text.ts";
 
@@ -99,6 +106,7 @@ interface InstanceExecResponse {
 }
 
 export interface Agent37SandboxOptions {
+  imageFor?: ImageFor;
   apiKey?: string;
   baseUrl?: string;
   namePrefix?: string;
@@ -196,14 +204,14 @@ export function createAgent37Sandbox(opts: Agent37SandboxOptions): Sandbox {
     }
   }
 
-  async function createInstance(name: string, memoryGb?: number): Promise<InstanceInfo> {
+  async function createInstance(name: string, memoryGb?: number, chosen?: string): Promise<InstanceInfo> {
     const sized = memoryGb ? { ...resources, memory: memoryGb } : resources;
     const res = await fetchWithRetry(
       (signal) =>
         send(
           "POST",
           "/v1/instances",
-          { template, name, resources: sized, auto_sleep: true },
+          { template: chosen ?? template, name, resources: sized, auto_sleep: true },
           CREATE_TIMEOUT_MS,
           signal,
         ),
@@ -350,7 +358,7 @@ export function createAgent37Sandbox(opts: Agent37SandboxOptions): Sandbox {
   }
 
   async function writeAbsBytes(name: string, absPath: string, data: Uint8Array): Promise<void> {
-    const part = `${absPath}.${randomUUID().slice(0, 8)}.part`;
+    const part = `${tempPathBeside(absPath)}.part`;
     const b64 = Buffer.from(data).toString("base64");
     const mk = await postExec(name, `mkdir -p "$(dirname ${shq(absPath)})" && : > ${shq(part)}`, 60);
     if (mk.exit_code !== 0) throw new Error(`agent37 write ${absPath}: mkdir failed (${mk.exit_code})`);
@@ -424,7 +432,7 @@ export function createAgent37Sandbox(opts: Agent37SandboxOptions): Sandbox {
           return { coldStart: false };
         }
         onStatus?.("Creating the sandbox…");
-        const info = await createInstance(name, memoryGb);
+        const info = await createInstance(name, memoryGb, await opts.imageFor?.(key));
         idByName.set(name, info.id);
         return { coldStart: true };
       }),

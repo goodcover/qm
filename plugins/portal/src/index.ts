@@ -10,7 +10,7 @@ import { INVITE_LOGIN_SCRIPT, INVITE_LOGIN_SCRIPT_HASH } from "./invite-login.ts
 import { isDnsLabel } from "../../chassis/src/dns-label.ts";
 import { reportBackendError, withRequestContext } from "../../chassis/src/error-reporting.ts";
 import "./instrument.ts";
-import { provisionTrustedAdmin } from "./trusted-admin.ts";
+import { provisionTrustedAdmin, selfServeWorkspace } from "./trusted-admin.ts";
 import {
   CARD_SCENE_PATH,
   cardPage,
@@ -32,13 +32,13 @@ import { ADMIN_LOGIN_SCRIPT, ADMIN_LOGIN_SCRIPT_HASH, openAdminLogin } from "./a
 import { LRUCache } from "lru-cache";
 import { createCanonicalResolver, IdentityRejected } from "./canonical.ts";
 import { createSignedInNames } from "./signed-in-name.ts";
-import { createTrustedEntry, trustedEntryConfig } from "./trusted-entry.ts";
+import { createTrustedEntry, trustedEntryConfig, trustedPrincipal } from "./trusted-entry.ts";
 import { coreAppHostTenant, createAppHandoff } from "./app-handoff.ts";
 import {
   coreEmailTenants,
-  coreWorkspace,
   createTenantChoice,
   verifiedEmail,
+  type ExternalOrg,
   type SignInTenant,
   type TrustedSignIn,
   type VerifiedSignIn,
@@ -77,16 +77,14 @@ import {
   hostedDomainHint,
 } from "./oidc.ts";
 import {
-  proxyToDeployment,
+  proxyToApp,
   proxyToUpstream,
   proxyToAppHost,
   relayUpgradeToAppHost,
   FORWARD_AGENT_API_HEADERS,
-  FORWARD_DEPLOYMENT_GIT_HEADERS,
+  FORWARD_APP_GIT_HEADERS,
   FORWARD_DEPLOYMENT_LAYER_HEADERS,
-  FORWARD_OAUTH_HEADERS,
   FORWARD_BROKER_HEADERS,
-  FORWARD_WEBHOOK_HEADERS,
   INTERNAL_HEADERS,
 } from "./proxy.ts";
 import { signedHeaders, withSourceAuthNonce } from "../../chassis/src/core-client.ts";
@@ -106,6 +104,7 @@ import {
   isLoopbackUrl,
   isSecureOrLoopbackUrl,
   KEEP_ALIVE_TIMEOUT_MS,
+  destroyIfRequestFailed,
   logUnansweredCloses,
 } from "../../chassis/src/http.ts";
 import {
@@ -115,7 +114,8 @@ import {
   PORTAL_IDENTITY_SECRET,
   isMissingOrPlaceholder,
 } from "../../chassis/src/env.ts";
-import { isDeploymentGitRoute } from "../../chassis/src/deployment-git.ts";
+import { isAppGitRoute } from "../../chassis/src/app-git.ts";
+import { matchPublicPassthrough } from "./public-passthrough.ts";
 
 const PUBLIC_URL = (process.env.PUBLIC_WEB_URL ?? "http://localhost:8097").replace(/\/$/, "");
 const SESSION_SECRET = process.env.PORTAL_SESSION_SECRET;
@@ -228,21 +228,23 @@ const sessionKey = deriveKey(SESSION_SECRET ?? DEV_SECRET, "portal.session.v1");
 const tmpKey = deriveKey(SESSION_SECRET ?? DEV_SECRET, "portal.tmp.v1");
 const impersonateKey = deriveKey(SESSION_SECRET ?? DEV_SECRET, "portal.impersonate.v1");
 const trustedOidc = trustedEntryConfig(process.env, PUBLIC_URL);
+const trustedSubjectPrefix = trustedOidc
+  ? `oidc:${createHash("sha256").update(trustedOidc.issuer).digest("hex")}:`
+  : undefined;
 const trustedSignInLabel = trustedOidc ? process.env.PORTAL_TRUSTED_OIDC_LABEL?.trim() || undefined : undefined;
+const trustedAssertions = Boolean(
+  trustedOidc &&
+  CORE_SIGNING_SECRET &&
+  PORTAL_IDENTITY_SECRET &&
+  PORTAL_IDENTITY_SECRET.length >= 32 &&
+  PORTAL_IDENTITY_SECRET !== CORE_SIGNING_SECRET,
+);
 const trustedAdminEnabled = process.env.PORTAL_TRUSTED_OIDC_ADMIN === "1";
-if (
-  trustedAdminEnabled &&
-  (!trustedOidc ||
-    !CORE_SIGNING_SECRET ||
-    !PORTAL_IDENTITY_SECRET ||
-    PORTAL_IDENTITY_SECRET.length < 32 ||
-    PORTAL_IDENTITY_SECRET === CORE_SIGNING_SECRET)
-)
+if (trustedAdminEnabled && !trustedAssertions)
   throw new Error("Trusted administrator provisioning requires trusted OIDC and a distinct portal identity secret");
 const claimTrusted = (key: string, expiresAt: number) =>
   claimOnce(coreClaimStore(CORE, CORE_SIGNING_SECRET, "portal"), key, expiresAt);
 const trustedEntry = trustedOidc ? createTrustedEntry(trustedOidc, SESSION_SECRET ?? DEV_SECRET, claimTrusted) : null;
-const workspaceFor = coreWorkspace(CORE, CORE_SIGNING_SECRET);
 const IMPERSONATE_TTL_S = Number(process.env.PORTAL_IMPERSONATE_TTL_S ?? 3600);
 const appHandoff = createAppHandoff({
   publicUrl: PUBLIC_URL,
@@ -272,7 +274,8 @@ const ADMIN_TTL_MS = 60_000;
 const ADMIN_PROBE_TIMEOUT_MS = 6_500;
 const ADMIN_PROBE_ATTEMPTS = 2;
 const ADMIN_PROBE_RETRY_DELAY_MS = 250;
-const adminCache = new LRUCache<string, Map<string, boolean>>({ max: 10_000, ttl: ADMIN_TTL_MS });
+type AdminProbeRole = "org_admin" | "owner" | "none";
+const adminCache = new LRUCache<string, Map<string, AdminProbeRole>>({ max: 10_000, ttl: ADMIN_TTL_MS });
 
 function portalIdentityHeaders(sub: string, t?: string): Record<string, string> {
   return PORTAL_IDENTITY_SECRET
@@ -285,7 +288,7 @@ function portalIdentityHeaders(sub: string, t?: string): Record<string, string> 
     : {};
 }
 
-async function adminProbeAttempt(sub: string, tenant?: string): Promise<boolean | null> {
+async function adminProbeAttempt(sub: string, tenant?: string): Promise<AdminProbeRole | null> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ADMIN_PROBE_TIMEOUT_MS);
   try {
@@ -300,12 +303,13 @@ async function adminProbeAttempt(sub: string, tenant?: string): Promise<boolean 
       console.warn(`[portal] admin probe returned HTTP ${r.status}`);
       return null;
     }
-    const j = (await r.json()) as { isAdmin?: unknown };
+    const j = (await r.json()) as { isAdmin?: unknown; role?: unknown };
     if (typeof j.isAdmin !== "boolean") {
       console.warn("[portal] admin probe returned an invalid admin status");
       return null;
     }
-    return j.isAdmin;
+    if (!j.isAdmin) return "none";
+    return j.role === "owner" ? "owner" : "org_admin";
   } catch (error) {
     console.warn(`[portal] admin probe failed: ${errMessage(error)}`);
     return null;
@@ -314,22 +318,30 @@ async function adminProbeAttempt(sub: string, tenant?: string): Promise<boolean 
   }
 }
 
-async function isAdmin(sub: string, tenant?: string): Promise<boolean> {
+async function adminRoleOf(sub: string, tenant?: string): Promise<AdminProbeRole> {
   const hit = adminCache.get(sub)?.get(tenant ?? "");
   if (hit !== undefined) return hit;
   for (let attempt = 0; attempt < ADMIN_PROBE_ATTEMPTS; attempt++) {
-    const isAdmin = await adminProbeAttempt(sub, tenant);
-    if (isAdmin === null) {
+    const role = await adminProbeAttempt(sub, tenant);
+    if (role === null) {
       if (attempt + 1 < ADMIN_PROBE_ATTEMPTS)
         await new Promise((resolve) => setTimeout(resolve, ADMIN_PROBE_RETRY_DELAY_MS));
       continue;
     }
     const known = adminCache.get(sub);
-    if (known) known.set(tenant ?? "", isAdmin);
-    else adminCache.set(sub, new Map([[tenant ?? "", isAdmin]]));
-    return isAdmin;
+    if (known) known.set(tenant ?? "", role);
+    else adminCache.set(sub, new Map([[tenant ?? "", role]]));
+    return role;
   }
-  return false;
+  return "none";
+}
+
+async function isAdmin(sub: string, tenant?: string): Promise<boolean> {
+  return (await adminRoleOf(sub, tenant)) !== "none";
+}
+
+async function isOrgAdmin(sub: string, tenant?: string): Promise<boolean> {
+  return (await adminRoleOf(sub, tenant)) === "org_admin";
 }
 
 const CANONICAL_TIMEOUT_MS = 4_000;
@@ -618,12 +630,6 @@ async function coreImpersonate(
   }
 }
 
-function isOAuthPublicPassthrough(method: string, pathname: string): boolean {
-  if (method !== "GET") return false;
-  if (/^\/v1\/connectors\/oauth\/[^/]+\/callback$/.test(pathname)) return true;
-  return false;
-}
-
 function hasAgentCapability(req: IncomingMessage): boolean {
   const value = req.headers["x-agent-capability"];
   return typeof value === "string" && value.trim().length > 0;
@@ -702,6 +708,7 @@ const server = createServer((req, res) => {
       );
   });
   void withRequestContext("portal", req, res, () => handle(req, res)).catch((err: unknown) => {
+    if (destroyIfRequestFailed(req, res, err)) return;
     errorLogged = true;
     reportBackendError(err);
     console.error("[portal] 500 %s %s: %s", req.method ?? "?", (req.url ?? "?").split("?")[0], String(err));
@@ -838,7 +845,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       }
     }
     const signedOutSession = currentSession(req);
-    const redirectTo = !AUTH_BROKER_UPSTREAM && signedOutSession ? "/auth/signed-out" : "/";
+    const trustedSignOut = Boolean(trustedSubjectPrefix && signedOutSession?.sub.startsWith(trustedSubjectPrefix));
+    const redirectTo = signedOutSession && (!AUTH_BROKER_UPSTREAM || trustedSignOut) ? "/auth/signed-out" : "/";
     setSession(res, [
       ...(signedOutSession ? loginProviderCookie(signedOutSession.sub) : []),
       ...signedOutCookies(SECURE_COOKIES, COOKIE_DOMAIN, STALE_COOKIE_DOMAIN),
@@ -903,7 +911,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (pathname === "/auth/impersonate" && method === "POST") {
     if (!session) return staleSession ? identityUnavailable(req, res) : json(res, 401, { error: "sign in" });
     if (!sameOriginRequest(req)) return json(res, 403, { error: "forbidden", message: "cross-origin request refused" });
-    if (!(await isAdmin(session.sub, session.t)))
+    if (!(await isOrgAdmin(session.sub, session.t)))
       return json(res, 403, { error: "forbidden", message: "admin access required" });
     const target = (url.searchParams.get("target") ?? "").trim();
     if (!target) return json(res, 400, { error: "bad_request", message: "target required" });
@@ -958,49 +966,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return json(res, 400, { error: "bad_request", message: "illegal path" });
   }
 
-  if (
-    (pathname === "/v1/slack/managed/installation" && (method === "POST" || method === "DELETE")) ||
-    (pathname === "/v1/slack/managed/events" && method === "POST")
-  ) {
-    return proxyToUpstream(req, res, { baseUrl: CORE, path: pathname, search: "" }, ["authorization", "content-type"]);
-  }
-
-  if (pathname === "/v1/surfaces/partner-chat/events" && method === "POST") {
-    return proxyToUpstream(req, res, { baseUrl: CORE, path: pathname, search: "" }, [
-      "content-type",
-      "content-length",
-      "x-agent-app-request-timestamp",
-      "x-agent-app-signature",
-    ]);
-  }
-
-  if (method === "POST" && pathname === "/slack/events") {
-    return proxyToUpstream(req, res, { baseUrl: CORE, path: pathname, search: url.search }, [
-      ...FORWARD_WEBHOOK_HEADERS,
-      "content-length",
-      "x-slack-retry-num",
-      "x-slack-retry-reason",
-    ]);
-  }
-
-  if (method === "GET" && (pathname === "/v1/spend/export" || pathname === "/v1/deployments/export")) {
-    return proxyToUpstream(req, res, { baseUrl: CORE, path: pathname, search: url.search }, [
-      "authorization",
-      "accept",
-    ]);
-  }
-
-  if (
-    method === "POST" &&
-    (/^\/v1\/webhooks\/incoming\/[^/]+$/.test(pathname) || /^\/v1\/loop-ingress\/[^/]+$/.test(pathname))
-  ) {
+  const passthrough = matchPublicPassthrough(method, pathname);
+  if (passthrough) {
     return proxyToUpstream(
       req,
       res,
-      { baseUrl: CORE, path: pathname, search: url.search },
-      pathname.startsWith("/v1/loop-ingress/")
-        ? [...FORWARD_WEBHOOK_HEADERS, "authorization"]
-        : FORWARD_WEBHOOK_HEADERS,
+      { baseUrl: CORE, path: pathname, search: passthrough.forwardSearch ? url.search : "" },
+      passthrough.headers,
     );
   }
 
@@ -1021,10 +993,6 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (method === "GET" && selfConnect) {
     if (!session) return consentBounce();
     return handleSelfConnect(res, { provider: decodeURIComponent(selfConnect[1] ?? ""), session });
-  }
-
-  if (isOAuthPublicPassthrough(method, pathname)) {
-    return proxyToUpstream(req, res, { baseUrl: CORE, path: pathname, search: url.search }, FORWARD_OAUTH_HEADERS);
   }
 
   const dropForm = /^\/drop\/([^/]+)\/form$/.exec(pathname);
@@ -1059,13 +1027,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     ]);
   }
 
-  if (isDeploymentGitRoute(method, pathname)) {
-    return proxyToUpstream(
-      req,
-      res,
-      { baseUrl: CORE, path: pathname, search: url.search },
-      FORWARD_DEPLOYMENT_GIT_HEADERS,
-    );
+  if (isAppGitRoute(method, pathname)) {
+    return proxyToUpstream(req, res, { baseUrl: CORE, path: pathname, search: url.search }, FORWARD_APP_GIT_HEADERS);
   }
 
   if (isSourceSignedPassthrough(method, pathname)) {
@@ -1089,7 +1052,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     res.writeHead(308, { location: `${stripped}${url.search}`, "cache-control": "no-store" });
     return void res.end();
   }
-  const isDeployment = seg === "d" || seg === "deployments";
+  const isAppPath = seg === "d";
 
   if (core && method === "GET") {
     if (/^\/share\/external\/[a-f0-9-]{36}(?:\/files\/[a-f0-9-]{36})?$/.test(pathname) && core.serves(method, pathname))
@@ -1097,7 +1060,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     if (/^\/assets\/[a-zA-Z0-9_.-]+$/.test(pathname)) return core.shell(withoutInternalHeaders(req), res);
   }
 
-  if (!isDeployment) session ??= staleSession;
+  if (!isAppPath) session ??= staleSession;
   if (!session) {
     if (staleSession) return identityUnavailable(req, res);
     if (method === "GET" && wantsHtml(req)) {
@@ -1113,13 +1076,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return json(res, 403, { error: "forbidden", message: "cross-origin request refused" });
   }
 
-  if (isDeployment) {
-    const rest = pathname.slice(`/${seg}/`.length);
+  if (isAppPath) {
+    const rest = pathname.slice("/d/".length);
     const slash = rest.indexOf("/");
     const id = decodeURIComponent(slash === -1 ? rest : rest.slice(0, slash));
     const subPath = slash === -1 ? "/" : rest.slice(slash);
     if (!id) return json(res, 404, { error: "not_found" });
-    return proxyToDeployment(req, res, {
+    return proxyToApp(req, res, {
       coreBase: CORE,
       id,
       subPath,
@@ -1370,7 +1333,7 @@ async function trustedAuth(req: IncomingMessage, res: ServerResponse, url: URL):
   if (url.pathname !== "/auth/trusted/callback") return json(res, 404, { error: "not_found" });
   setSession(res, [clearCookie("portal_trusted_tmp", "/auth/trusted", SECURE_COOKIES)]);
   try {
-    const identity = await trustedEntry.finish(readCookie(req.headers.cookie, "portal_trusted_tmp"), url, workspaceFor);
+    const identity = await trustedEntry.finish(readCookie(req.headers.cookie, "portal_trusted_tmp"), url);
     if (trustedAdminEnabled) {
       await provisionTrustedAdmin(
         {
@@ -1401,19 +1364,15 @@ async function trustedLogin(
   url: URL,
   entry: NonNullable<typeof trustedEntry>,
 ): Promise<void> {
-  const handle = url.searchParams.get("workspace");
-  const workspace = handle === null ? undefined : await workspaceFor(handle);
-  if (workspace === null) return sendHtml(res, 404, signInErrorHtml("unknown workspace"));
   const pending = openTmp(readCookie(req.headers.cookie, "portal_oidc_tmp"), tmpKey, Date.now())?.returnTo;
   const returnTo = sanitizeReturnTo(url.searchParams.get("returnTo") ?? pending ?? null, PUBLIC_URL, APPS_DOMAIN);
   const existing = currentSession(req);
-  const trustedPrefix = `oidc:${createHash("sha256").update(trustedOidc!.issuer).digest("hex")}:`;
-  const signedIn = existing && !existing.appOnly && existing.sub.startsWith(trustedPrefix);
-  if (signedIn && (!workspace || existing.t === workspace.tenant)) {
+  const signedIn = existing && !existing.appOnly && existing.sub.startsWith(trustedSubjectPrefix!);
+  if (signedIn) {
     res.writeHead(302, { location: returnTo, "cache-control": "no-store" });
     return void res.end();
   }
-  const login = entry.start(returnTo, handle && workspace ? { handle, ...workspace } : undefined);
+  const login = entry.start(returnTo);
   setSession(res, [
     setCookie("portal_trusted_tmp", login.cookie, { path: "/auth/trusted", maxAge: login.ttl, secure: SECURE_COOKIES }),
   ]);
@@ -1437,6 +1396,25 @@ const tenantChoice = createTenantChoice({
     sendHtml(res, status, html, scriptHash ? `${PAGE_CSP}; script-src '${scriptHash}'` : PAGE_CSP),
   finishSignIn,
   finishTrustedSignIn,
+  ...(trustedAssertions
+    ? {
+        selfServe: async (who: { subject: string; email: string | null }, org: ExternalOrg) => {
+          const tenant = await selfServeWorkspace(
+            {
+              core: CORE,
+              signingSecret: CORE_SIGNING_SECRET!,
+              identitySecret: PORTAL_IDENTITY_SECRET!,
+              org: ORG,
+              issuer: trustedOidc!.issuer,
+            },
+            who,
+            org,
+          );
+          adminCache.delete(trustedPrincipal(trustedOidc!.issuer, who.subject));
+          return tenant;
+        },
+      }
+    : {}),
 });
 
 function setAuthenticatedSession(

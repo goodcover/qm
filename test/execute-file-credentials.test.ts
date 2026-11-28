@@ -100,7 +100,12 @@ async function fixture(t: TestContext) {
                 files: materialized.files,
                 save: (updated: CredentialFile[]) =>
                   keychain.updateFiles({ ...materialized, writeback: true }, updated),
-                source: { credentialId: materialized.credentialId, ownerId: owner, service: "aws", writeback: true },
+                source: {
+                  credentialId: materialized.credentialId,
+                  ownerId: owner,
+                  service: "aws",
+                  writeback: true,
+                },
               },
             };
           },
@@ -369,8 +374,12 @@ test("refreshes made through a use grant never change the owner's saved login", 
 
 test("a new execution preserves older credential homes until their execution finishes", async (t) => {
   const f = await fixture(t);
-  const stale = await prepareExecutionFiles(f.sandbox, f.handle, [{ files: files("stale"), save: async () => [] }]);
-  const live = await prepareExecutionFiles(f.sandbox, f.handle, [{ files: files("live"), save: async () => [] }]);
+  const stale = await prepareExecutionFiles(f.sandbox, f.handle, [
+    { files: files("stale"), save: async () => ({ overruled: [] }) },
+  ]);
+  const live = await prepareExecutionFiles(f.sandbox, f.handle, [
+    { files: files("live"), save: async () => ({ overruled: [] }) },
+  ]);
   const staleDir = stale.env.HOME!.replace(/\/home$/, "");
   const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60_000);
   await utimes(staleDir, threeHoursAgo, threeHoursAgo);
@@ -591,6 +600,22 @@ test("a background job that changed nothing leaves other commands' saves alone",
   await bg.waitForExit(started.processId);
   await ctx.backgroundPoll(started.processId);
   assert.equal(await savedValue(f), "saved-meanwhile");
+});
+
+test("a command saves a whole re-login, new files included", async (t) => {
+  const f = await fixture(t);
+  const m = await f.keychain.materializeOwnById(owner, f.credential.id, scope);
+  if (m.kind !== "file") throw new Error("Expected files");
+  const save = (updated: CredentialFile[]) => f.keychain.updateFiles({ ...m, writeback: true }, updated);
+  const result = await f
+    .context({
+      commandCredentials: [{ handle: "aws", resolve: async () => ({ env: [], files: { files: m.files, save } }) }],
+    })
+    .execute('printf new > "$HOME/.aws/config"; printf changed > "$HOME/.aws/sso/cache/session.json"', {
+      credentials: ["aws"],
+    });
+  assert.equal(result.stderr, "");
+  assert.deepEqual(await savedFiles(f), { ".aws/config": "new", ".aws/sso/cache/session.json": "changed" });
 });
 
 test("a command whose change loses a conflict says so on stderr", async (t) => {

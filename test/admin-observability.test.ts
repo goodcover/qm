@@ -8,28 +8,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { createInsecureTestServer } from "../src/api/server.ts";
-import { buildApp } from "./support/build-app.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import type { TurnRequest } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
 import { isAgentReply, isUserItem, type Item } from "../src/sessions/items.ts";
+import { personalScope } from "../src/types.ts";
 
 function start(overrides: Parameters<typeof testConfig>[0] = {}) {
   const config = testConfig({ dataDir: mkdtempSync(join(tmpdir(), "admin-obs-")), ...overrides });
   const built = buildApp(config);
-  const server = createInsecureTestServer(built.app, {
-    admin: built.admin,
-    sessions: built.sessions,
-    auditLog: built.auditLog,
-    errors: built.errors,
-    runs: built.runs,
-    files: built.files,
-    config: built.config,
-    deliveries: built.deliveries,
-    crons: built.crons,
-  });
+  const server = createInsecureTestServer(built.app, testCore(built));
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
-  return { base, built, close: () => new Promise<void>((r) => server.close(() => r())) };
+  return { base, built, close: () => new Promise<void>((r) => server.close(() => r()).closeAllConnections()) };
 }
 
 const ALICE = { "x-admin-actor": "admin-alice@default-org" };
@@ -247,7 +238,7 @@ test("batched capture reads retain exact session and turn pairs", async () => {
   const s = start();
   try {
     const sessions = await Promise.all(
-      ["a", "b"].map((id) => s.built.sessions.getOrCreateByThread(`web:batch:${id}`, "dm", "personal:batch")),
+      ["a", "b"].map((id) => s.built.sessions.getOrCreateByThread(`web:batch:${id}`, "dm", personalScope("batch"))),
     );
     for (const session of sessions)
       for (const turnSeq of [1, 2])
@@ -306,7 +297,12 @@ test("recipient delivery rows expose origin provenance and gated origin context"
     });
 
     const delivery = await s.built.deliveries.enqueue({
-      destination: { type: "principal", target: "U-erica", audienceScopeId: "personal:U-erica", onBehalfOf: "U-alice" },
+      destination: {
+        type: "principal",
+        target: "U-erica",
+        audienceScopeId: personalScope("U-erica"),
+        onBehalfOf: "U-alice",
+      },
       text: "The script ran clean and posted the digest DM.",
       attachments: [
         {
@@ -353,7 +349,7 @@ test("recipient delivery rows expose origin provenance and gated origin context"
 
     const scopedRead = await get(
       s.base,
-      `/v1/admin/sessions/${encodeURIComponent(recipient!.id)}?scope=${encodeURIComponent("personal:U-erica")}`,
+      `/v1/admin/sessions/${encodeURIComponent(recipient!.id)}?scope=${encodeURIComponent(personalScope("U-erica"))}`,
     );
     assert.equal(scopedRead.status, 200);
     const scopedBody = (await scopedRead.json()) as any;
@@ -421,7 +417,12 @@ test("recipient delivery rows expose non-cron wake provenance without cron idemp
     assert.equal(sourceBody.origin.fireKey, fireKey);
 
     const delivery = await s.built.deliveries.enqueue({
-      destination: { type: "principal", target: "U-erica", audienceScopeId: "personal:U-erica", onBehalfOf: "U-alice" },
+      destination: {
+        type: "principal",
+        target: "U-erica",
+        audienceScopeId: personalScope("U-erica"),
+        onBehalfOf: "U-alice",
+      },
       text: "Webhook alert triaged.",
       idempotencyKey: "delivery:non-cron-key",
       provenance: {
@@ -456,7 +457,7 @@ test("recipient delivery rows expose non-cron wake provenance without cron idemp
 
     const scopedRead = await get(
       s.base,
-      `/v1/admin/sessions/${encodeURIComponent(recipient!.id)}?scope=${encodeURIComponent("personal:U-erica")}`,
+      `/v1/admin/sessions/${encodeURIComponent(recipient!.id)}?scope=${encodeURIComponent(personalScope("U-erica"))}`,
     );
     assert.equal(scopedRead.status, 200);
     const scopedBody = (await scopedRead.json()) as any;
@@ -469,7 +470,7 @@ test("recipient delivery rows expose non-cron wake provenance without cron idemp
       destination: {
         type: "principal",
         target: "U-mismatch",
-        audienceScopeId: "personal:U-mismatch",
+        audienceScopeId: personalScope("U-mismatch"),
         onBehalfOf: "U-alice",
       },
       text: "Mismatched legacy provenance.",
@@ -507,7 +508,12 @@ test("a live conversation post's provenance joins its source session but renders
     const sourceScope = "channel:C-live";
     const source = await s.built.sessions.getOrCreateByThread("slack/C-live:171.5", "channel", sourceScope, "live");
     const delivery = await s.built.deliveries.enqueue({
-      destination: { type: "principal", target: "U-erica", audienceScopeId: "personal:U-erica", onBehalfOf: "U-alice" },
+      destination: {
+        type: "principal",
+        target: "U-erica",
+        audienceScopeId: personalScope("U-erica"),
+        onBehalfOf: "U-alice",
+      },
       text: "forwarding this from the channel",
       idempotencyKey: "post:live:1",
       provenance: {
@@ -574,7 +580,7 @@ test("principal deliveries render as delivery events and later DM turns get stru
   const s = start();
   try {
     const cron = await s.built.app.createCron({
-      ownerScopeId: "personal:U-carol",
+      ownerScopeId: personalScope("U-carol"),
       owner: "U-carol",
       createdBy: "U-carol",
       schedule: { everyMs: 60_000 },
@@ -582,7 +588,12 @@ test("principal deliveries render as delivery events and later DM turns get stru
       message: "the deploy is done",
     });
     const delivery = await s.built.deliveries.enqueue({
-      destination: { type: "principal", target: "U-alice", audienceScopeId: "personal:U-alice", onBehalfOf: "U-carol" },
+      destination: {
+        type: "principal",
+        target: "U-alice",
+        audienceScopeId: personalScope("U-alice"),
+        onBehalfOf: "U-carol",
+      },
       text: "the deploy is done",
       attachments: [
         {
@@ -626,7 +637,7 @@ test("principal deliveries render as delivery events and later DM turns get stru
 
     const scopedTx = await get(
       s.base,
-      `/v1/admin/sessions/${encodeURIComponent(session!.id)}?scope=${encodeURIComponent("personal:U-alice")}`,
+      `/v1/admin/sessions/${encodeURIComponent(session!.id)}?scope=${encodeURIComponent(personalScope("U-alice"))}`,
     );
     assert.equal(scopedTx.status, 200);
     const scopedBody = (await scopedTx.json()) as any;
@@ -660,7 +671,7 @@ test("monitor delivery origin context is scope-gated in admin", async () => {
     const source = await s.built.sessions.getOrCreateByThread(
       `agent:main:monitor:${monitorId}`,
       "dm",
-      "personal:U-carol",
+      personalScope("U-carol"),
     );
     const writer = { sessionId: source.id };
     const sourceUser = await s.built.sessions.append(writer, {
@@ -675,19 +686,24 @@ test("monitor delivery origin context is scope-gated in admin", async () => {
       turnSeq: sourceUser.seq,
       step: 0,
       model: "mock",
-      scopeLabel: "personal:U-carol",
+      scopeLabel: personalScope("U-carol"),
       promptEnvelope: { model: "mock", messages: [{ role: "user", content: "monitor wake" }] },
       truncated: false,
     });
     const delivery = await s.built.deliveries.enqueue({
-      destination: { type: "principal", target: "U-alice", audienceScopeId: "personal:U-alice", onBehalfOf: "U-carol" },
+      destination: {
+        type: "principal",
+        target: "U-alice",
+        audienceScopeId: personalScope("U-alice"),
+        onBehalfOf: "U-carol",
+      },
       text: "Approval is due.",
       idempotencyKey: `monitor:${monitorId}:42`,
       provenance: {
         trigger: "monitor",
         surface: "monitor",
         fireKey: `monitor:${monitorId}:42`,
-        sourceScopeId: "personal:U-carol",
+        sourceScopeId: personalScope("U-carol"),
         sourceThreadRef: `agent:main:monitor:${monitorId}`,
         sourceSessionId: source.id,
         sourceUserSeq: sourceUser.seq,
@@ -719,7 +735,7 @@ test("monitor delivery origin context is scope-gated in admin", async () => {
 
     const scopedRead = await get(
       s.base,
-      `/v1/admin/sessions/${encodeURIComponent(recipient!.id)}?scope=${encodeURIComponent("personal:U-alice")}`,
+      `/v1/admin/sessions/${encodeURIComponent(recipient!.id)}?scope=${encodeURIComponent(personalScope("U-alice"))}`,
     );
     assert.equal(scopedRead.status, 200);
     const scopedBody = (await scopedRead.json()) as any;
@@ -982,19 +998,19 @@ test("cron fire rows carry the fire's result digest from the cron's fire log", a
 test("session deep links resolve by id even when the scope filter does not match", async () => {
   const s = start();
   try {
-    const sess = await s.built.sessions.getOrCreateByThread("dm:U9:t1", "dm", "personal:U9");
+    const sess = await s.built.sessions.getOrCreateByThread("dm:U9:t1", "dm", personalScope("U9"));
     const mismatched = await get(
       s.base,
-      `/v1/admin/sessions/${encodeURIComponent(sess.id)}?scope=${encodeURIComponent("personal:someone-else")}`,
+      `/v1/admin/sessions/${encodeURIComponent(sess.id)}?scope=${encodeURIComponent(personalScope("someone-else"))}`,
     );
     assert.equal(mismatched.status, 200, "a stale or mismatched scope param cannot break a session link");
     const body = (await mismatched.json()) as any;
     assert.equal(body.session.id, sess.id);
-    assert.equal(body.session.scopeId, "personal:U9");
+    assert.equal(body.session.scopeId, personalScope("U9"));
 
     const llm = await get(
       s.base,
-      `/v1/admin/sessions/${encodeURIComponent(sess.id)}/llm?scope=${encodeURIComponent("personal:someone-else")}`,
+      `/v1/admin/sessions/${encodeURIComponent(sess.id)}/llm?scope=${encodeURIComponent(personalScope("someone-else"))}`,
     );
     assert.equal(llm.status, 200);
   } finally {
@@ -1015,15 +1031,7 @@ test("the Files view is the document store (write-tool artifacts), not the sandb
     data: Buffer.from("%PDF-1.4 deck"),
     direction: "out",
   });
-  const server = createInsecureTestServer(built.app, {
-    admin: built.admin,
-    sessions: built.sessions,
-    auditLog: built.auditLog,
-    errors: built.errors,
-    runs: built.runs,
-    files: built.files,
-    sandboxBackend: "sprites",
-  });
+  const server = createInsecureTestServer(built.app, { ...testCore(built), sandboxBackend: "sprites" });
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   try {
@@ -1035,7 +1043,7 @@ test("the Files view is the document store (write-tool artifacts), not the sandb
     assert.equal(doc.scopeId, scope);
     assert.ok(doc.openable);
   } finally {
-    await new Promise<void>((r) => server.close(() => r()));
+    await new Promise<void>((r) => server.close(() => r()).closeAllConnections());
   }
 });
 
@@ -1074,7 +1082,7 @@ test("the files listing filters by name server-side with q", async () => {
 
 test("a saved document is read and downloaded by artifact id", async () => {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "admin-obs-doc-")) }));
-  const scope = "personal:U1";
+  const scope = personalScope("U1");
   await built.files.put({
     id: "csv-1",
     ownerScopeId: scope,
@@ -1085,15 +1093,7 @@ test("a saved document is read and downloaded by artifact id", async () => {
     data: Buffer.from("a,b\n1,2"),
     direction: "out",
   });
-  const server = createInsecureTestServer(built.app, {
-    admin: built.admin,
-    sessions: built.sessions,
-    auditLog: built.auditLog,
-    errors: built.errors,
-    runs: built.runs,
-    files: built.files,
-    sandboxBackend: "sprites",
-  });
+  const server = createInsecureTestServer(built.app, { ...testCore(built), sandboxBackend: "sprites" });
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   try {
@@ -1111,7 +1111,7 @@ test("a saved document is read and downloaded by artifact id", async () => {
       "bytes are downloadable by id",
     );
   } finally {
-    await new Promise<void>((r) => server.close(() => r()));
+    await new Promise<void>((r) => server.close(() => r()).closeAllConnections());
   }
 });
 
@@ -1135,19 +1135,16 @@ test("admin governance reports the sandbox's actual egress enforcement capabilit
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "admin-egress-capability-")) }));
   const read = async (declared: "none" | "ip_port" | "domain", effective: "none" | "ip_port" | "domain") => {
     const server = createInsecureTestServer(built.app, {
-      admin: built.admin,
-      config: built.config,
-      auditLog: built.auditLog,
-      sandboxBackend: "sprites",
-      egressDeclaredEnforcement: declared,
-      egressEnforcement: effective,
+      ...testCore(built),
+      sandbox: { profile: { backend: "sprites", egressEnforcement: declared } } as never,
+      egressControlPlaneConfigured: declared === effective,
     });
     server.listen(0);
     try {
       const base = `http://localhost:${(server.address() as AddressInfo).port}`;
       return (await getJson(base, "/v1/admin/scopes/org:default-org")).egressEnforcement;
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()).closeAllConnections());
     }
   };
   assert.deepEqual(await read("none", "none"), {
@@ -1190,11 +1187,7 @@ test("admin governance reports the sandbox's actual egress enforcement capabilit
 
 test("admin governance: base model round-trips per-scope, validates ids", async () => {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "admin-model-")) }));
-  const server = createInsecureTestServer(built.app, {
-    admin: built.admin,
-    config: built.config,
-    auditLog: built.auditLog,
-  });
+  const server = createInsecureTestServer(built.app, testCore(built));
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   const putModel = (scope: string, modelId: string, headers: Record<string, string>) =>
@@ -1253,17 +1246,13 @@ test("admin governance: base model round-trips per-scope, validates ids", async 
     assert.equal((await putModel("org:default-org", "", ALICE)).status, 200, "empty modelId clears the override");
     assert.equal((await getJson(base, "/v1/admin/scopes/org:default-org")).baseModel, null);
   } finally {
-    await new Promise<void>((r) => server.close(() => r()));
+    await new Promise<void>((r) => server.close(() => r()).closeAllConnections());
   }
 });
 
 test("admin governance: browse step limit round-trips, validates, and is org-scoped", async () => {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "admin-browsesteps-")) }));
-  const server = createInsecureTestServer(built.app, {
-    admin: built.admin,
-    config: built.config,
-    auditLog: built.auditLog,
-  });
+  const server = createInsecureTestServer(built.app, testCore(built));
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   const putSteps = (scope: string, steps: unknown, headers: Record<string, string>) =>
@@ -1303,17 +1292,65 @@ test("admin governance: browse step limit round-trips, validates, and is org-sco
     assert.equal((await putSteps("org:default-org", "", ALICE)).status, 200, "empty clears to the default");
     assert.equal((await getJson(base, "/v1/admin/scopes/org:default-org")).browseMaxSteps, null);
   } finally {
-    await new Promise<void>((r) => server.close(() => r()));
+    await new Promise<void>((r) => server.close(() => r()).closeAllConnections());
+  }
+});
+
+test("admin governance: compaction keep percent round-trips, validates, and is org-scoped", async () => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "admin-compactionkeep-")) }));
+  const server = createInsecureTestServer(built.app, testCore(built));
+  server.listen(0);
+  const base = `http://localhost:${(server.address() as AddressInfo).port}`;
+  const put = (scope: string, percent: unknown, headers: Record<string, string>) =>
+    fetch(base + `/v1/admin/scopes/${encodeURIComponent(scope)}/compaction-keep-percent`, {
+      method: "PUT",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ percent }),
+    });
+  try {
+    assert.equal((await getJson(base, "/v1/admin/scopes/org:default-org")).compactionKeepPercent, null);
+    assert.equal((await put("org:default-org", 30, { "x-admin-actor": "nobody@default-org" })).status, 403);
+    assert.equal((await put("channel:C1", 30, ALICE)).status, 400);
+    for (const bad of [0, 70, 2.5, "abc"]) assert.equal((await put("org:default-org", bad, ALICE)).status, 400);
+    assert.equal((await put("org:default-org", "25", ALICE)).status, 200);
+    assert.equal((await getJson(base, "/v1/admin/scopes/org:default-org")).compactionKeepPercent, 25);
+    assert.equal((await built.config.getCompactionSettingsDurable()).keepPercent, 25);
+    assert.equal((await put("org:default-org", "", ALICE)).status, 200);
+    assert.equal((await built.config.getCompactionSettingsDurable()).keepPercent, null);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()).closeAllConnections());
+  }
+});
+
+test("admin governance: history budget round-trips, validates, and is org-scoped", async () => {
+  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "admin-historybudget-")) }));
+  const server = createInsecureTestServer(built.app, testCore(built));
+  server.listen(0);
+  const base = `http://localhost:${(server.address() as AddressInfo).port}`;
+  const put = (scope: string, tokens: unknown, headers: Record<string, string>) =>
+    fetch(base + `/v1/admin/scopes/${encodeURIComponent(scope)}/history-budget-tokens`, {
+      method: "PUT",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ tokens }),
+    });
+  try {
+    assert.equal((await getJson(base, "/v1/admin/scopes/org:default-org")).historyBudgetTokens, null);
+    assert.equal((await put("org:default-org", 60_000, { "x-admin-actor": "nobody@default-org" })).status, 403);
+    assert.equal((await put("channel:C1", 60_000, ALICE)).status, 400);
+    for (const bad of [0, -5, 20_000.5, "abc"]) assert.equal((await put("org:default-org", bad, ALICE)).status, 400);
+    assert.equal((await put("org:default-org", "60000", ALICE)).status, 200);
+    assert.equal((await getJson(base, "/v1/admin/scopes/org:default-org")).historyBudgetTokens, 60_000);
+    assert.equal((await built.config.getCompactionSettingsDurable()).historyBudgetTokens, 60_000);
+    assert.equal((await put("org:default-org", "", ALICE)).status, 200);
+    assert.equal((await built.config.getCompactionSettingsDurable()).historyBudgetTokens, null);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()).closeAllConnections());
   }
 });
 
 test("admin governance: spend limits round-trip per scope, validate, and clear", async () => {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "admin-spendlimit-")) }));
-  const server = createInsecureTestServer(built.app, {
-    admin: built.admin,
-    config: built.config,
-    auditLog: built.auditLog,
-  });
+  const server = createInsecureTestServer(built.app, testCore(built));
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   const put = (scope: string, body: unknown, headers: Record<string, string> = ALICE) =>
@@ -1338,7 +1375,7 @@ test("admin governance: spend limits round-trip per scope, validate, and clear",
     assert.equal((await put("channel:C1", { inherit: true })).status, 200);
     assert.equal(await built.config.getSpendLimitDurable("channel:C1"), null, "inherit clears it");
   } finally {
-    await new Promise<void>((r) => server.close(() => r()));
+    await new Promise<void>((r) => server.close(() => r()).closeAllConnections());
   }
 });
 
@@ -1370,7 +1407,7 @@ test("the sessions listing digests cron fires from the fire table, even after th
     const row = listed.sessions.find((x: any) => x.id === session.id);
     assert.equal(row?.result, "42 signups today", "the digest is read from the cron_fires table by thread ref");
 
-    await s.built.app.deleteCron(cron.id);
+    await s.built.app.deleteCron(cron.id, { actorId: cron.owner });
     const relisted = await getJson(s.base, "/v1/admin/sessions?scope=org:default-org&category=background");
     const survivor = relisted.sessions.find((x: any) => x.id === session.id);
     assert.equal(survivor?.result, "42 signups today", "fire digests outlive their cron");
@@ -1387,7 +1424,7 @@ test("admin errors paginate all retained records with scoped totals and bounded 
         category: "turn",
         code: String(i),
         message: "failure",
-        scopeLabel: "personal:U1",
+        scopeLabel: personalScope("U1"),
         sessionId: "test-session",
       });
       await s.built.errors.flush();
@@ -1396,7 +1433,7 @@ test("admin errors paginate all retained records with scoped totals and bounded 
       category: "turn",
       code: "other",
       message: "failure",
-      scopeLabel: "personal:U2",
+      scopeLabel: personalScope("U2"),
     });
     const path = "/v1/admin/errors?scope=personal:U1&sessionId=test-session";
     const page = await getJson(s.base, path + "&limit=50&offset=200");

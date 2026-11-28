@@ -148,7 +148,7 @@ export function keychainCompanyChatGPTAuth(
       return {
         auth: found.auth,
         async write(next) {
-          const overruled = await deps.keychain.updateFiles(
+          const { overruled } = await deps.keychain.updateFiles(
             bundle,
             bundle.files.map((file) =>
               file.path === found.path

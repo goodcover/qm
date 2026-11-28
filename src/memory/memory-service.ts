@@ -1,3 +1,6 @@
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { McpRemoteTool } from "../mcp/mcp-client.ts";
+import { ownPrivateConversation } from "../directory/person.ts";
 import type { ScopeId } from "../types.ts";
 import type { MemoryDisclosure } from "./disclosure.ts";
 import {
@@ -23,6 +26,7 @@ export interface MemoryProviderOutcome {
   provider: string;
   scope: ScopeId;
   outcome: "ok" | "empty" | "committed" | "pending" | "unknown" | "denied" | "timed_out" | "failed" | "disabled";
+  ref?: string;
   ms: number;
   code?: string;
   added?: number;
@@ -50,6 +54,13 @@ export interface MemoryCaptureContext extends MemoryCaptureMetadata, MemoryOutco
   idempotencyKey?: string;
 }
 
+export interface MemoryForgetContext extends MemoryOutcomeSink {
+  audienceScopeId?: ScopeId;
+  idempotencyKey?: string;
+  startedAt?: number;
+  approve?: (refs: string[]) => Promise<boolean>;
+}
+
 export interface MemoryEdit {
   id: string;
   text: string;
@@ -58,18 +69,59 @@ export interface MemoryEdit {
 export interface MemoryAuthority {
   actorId: string;
   context: "conversation" | "self" | "admin" | "maintenance";
+  personAuthority?: true;
 }
 
 export function changesNotebookOnly(by: MemoryAuthority | undefined): boolean {
   return by?.context !== "conversation" || !by.actorId.trim();
 }
 
-export function turnAuthority(actorId: string, access: { notebookOnly?: true } | undefined): MemoryAuthority {
-  return { actorId, context: access?.notebookOnly ? "maintenance" : "conversation" };
+export function brainActsAsPerson(
+  by: MemoryAuthority | undefined,
+  scopeId: ScopeId,
+  audienceScopeId: ScopeId | undefined,
+): boolean {
+  return (
+    !changesNotebookOnly(by) &&
+    by!.personAuthority === true &&
+    ownPrivateConversation(by!.actorId, scopeId, audienceScopeId)
+  );
+}
+
+export function turnAuthority(
+  actorId: string,
+  access: { notebookOnly?: true } | undefined,
+  personAuthority?: boolean,
+): MemoryAuthority {
+  return {
+    actorId,
+    context: access?.notebookOnly ? "maintenance" : "conversation",
+    ...(personAuthority ? { personAuthority: true } : {}),
+  };
+}
+
+interface MemoryReader {
+  actorId: string;
+  audienceScopeId?: ScopeId;
+}
+
+export interface BoundBrain {
+  id: string;
+  label: string;
+  tools: McpRemoteTool[];
 }
 
 export interface MemoryService {
   attestActor?: boolean;
+  lookupTools?(scopeId: ScopeId, reader: MemoryReader): Promise<McpRemoteTool[]>;
+  brains?(scopeId: ScopeId, reader: MemoryReader): Promise<BoundBrain[]>;
+  lookup?(
+    scopeId: ScopeId,
+    tool: string,
+    args: Record<string, unknown>,
+    by: MemoryAuthority | undefined,
+    context?: { audienceScopeId?: ScopeId; startedAt?: number },
+  ): Promise<CallToolResult>;
   withDisclosure?(access: MemoryDisclosure): MemoryService;
   recall(scopeId: ScopeId, context?: MemoryRecallContext): Promise<MemoryCandidate[]>;
   capture(
@@ -83,7 +135,7 @@ export interface MemoryService {
   read(scopeId: ScopeId): Promise<string>;
   facts?(scopeId: ScopeId): Promise<MemoryFact[]>;
   edit?(scopeId: ScopeId, edits: MemoryEdit[], by?: MemoryAuthority, context?: MemoryCaptureMetadata): Promise<void>;
-  delete?(scopeId: ScopeId, ids: string[], by?: MemoryAuthority): Promise<void>;
+  delete?(scopeId: ScopeId, ids: string[], by?: MemoryAuthority, context?: MemoryForgetContext): Promise<void>;
   metadata?(): Promise<Map<ScopeId, { bytes: number; updatedAt?: number }>>;
 }
 
@@ -102,16 +154,13 @@ export function queryFacts(
     .map((fact) => ({ ...factCandidate(fact), text: factLine(fact) }));
 }
 
-function cleanCapturedFacts(facts: string[]): string[] {
-  return facts.flatMap((f) => {
-    const text = f
-      .replace(/\s+/g, " ")
-      .trim()
-      .replace(/^[-*]\s+/, "")
-      .replace(/^\((\d{4}-\d\d-\d\d)\)\s*/, "on $1: ")
-      .replace(/\s+\(said in ([^()]+)\)\s*$/i, " [claimed source: $1]");
-    return text ? [text] : [];
-  });
+function cleanCapturedFact(f: string): string {
+  return f
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[-*]\s+/, "")
+    .replace(/^\((\d{4}-\d\d-\d\d)\)\s*/, "on $1: ")
+    .replace(/\s+\(said in ([^()]+)\)\s*$/i, " [claimed source: $1]");
 }
 
 function editedText(text: string): string {
@@ -131,7 +180,7 @@ function sameProvenance(a: MemoryProvenance, b: MemoryProvenance): boolean {
   );
 }
 
-function resolveIds(facts: readonly MemoryFact[], ids: readonly string[]): MemoryFact[] {
+export function resolveIds(facts: readonly MemoryFact[], ids: readonly string[]): MemoryFact[] {
   const byId = new Map(facts.map((fact) => [fact.id, fact]));
   const wanted = ids.map(parseFactId);
   const missing = [...new Set(wanted.filter((id) => !byId.has(id)))];
@@ -159,13 +208,15 @@ export function createNotebookMemory(store: FactStore): MemoryService {
     },
 
     async capture(scopeId, facts, at, by, context) {
-      const lines = cleanCapturedFacts(facts);
-      if (!lines.length) return 0;
-      const provenance = captureProvenance(scopeId, context);
+      const entries = facts.flatMap((raw, index) => {
+        const text = cleanCapturedFact(raw);
+        return text ? [{ text, provenance: captureProvenance(scopeId, context, index) }] : [];
+      });
+      if (!entries.length) return 0;
       return store.transact(scopeId, async (tx) => {
         const existing = new Map((await tx.list()).map((fact) => [normalizeClaim(fact.text), fact]));
         let added = 0;
-        for (const text of lines) {
+        for (const { text, provenance } of entries) {
           const key = normalizeClaim(text);
           const duplicate = existing.get(key);
           if (duplicate) {
@@ -204,7 +255,6 @@ export function createNotebookMemory(store: FactStore): MemoryService {
 
     async edit(scopeId, edits, _by, context) {
       const at = Date.now();
-      const exposure = context ? captureProvenance(scopeId, context) : undefined;
       await store.transact(scopeId, async (tx) => {
         const targets = resolveIds(
           await tx.list(),
@@ -212,6 +262,7 @@ export function createNotebookMemory(store: FactStore): MemoryService {
         );
         for (const [index, fact] of targets.entries()) {
           const text = editedText(edits[index]!.text);
+          const exposure = context ? captureProvenance(scopeId, context, index) : undefined;
           await tx.update(
             fact.id,
             { text, ...(exposure ? mergeProvenance([fact, exposure], fact.sensitivity) : {}) },

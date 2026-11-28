@@ -16,6 +16,7 @@ type TurnResolution = Awaited<ReturnType<OrchestratorDeps["resolution"]["resolve
 type TurnSandboxes = ReturnType<typeof createTurnSandboxes>;
 
 export function createTurnBrokers(turn: {
+  tenant: Tenant;
   deps: OrchestratorDeps;
   input: OrchestratorInput;
   actor: OrchestratorInput["actor"];
@@ -30,6 +31,7 @@ export function createTurnBrokers(turn: {
   assertDefaultUsable: TurnSandboxes["assertDefaultUsable"];
 }) {
   const {
+    tenant,
     deps,
     input,
     actor,
@@ -53,6 +55,7 @@ export function createTurnBrokers(turn: {
           scopeId: memoryScopeId,
           sessionRef: conversation.threadRef,
           ...(input.runId ? { runId: input.runId } : {}),
+          starter: { tenant, actorId: actor.id, botActor: input.botActor === true },
           ttlMs: deps.backgroundJobTtlMs,
           ttlMaxMs: deps.backgroundJobTtlMaxMs,
           assertComputerUsable: assertDefaultUsable,
@@ -169,25 +172,27 @@ export function createArtifactAccess(turn: {
   resolution: TurnResolution;
   provision: TurnSandboxes["provision"];
   provisionResource: TurnSandboxes["provisionResource"];
+  ownScopeBotWork: boolean;
 }) {
-  const { tenant, deps, conversation, scopeId, resolution, provision, provisionResource } = turn;
+  const { tenant, deps, conversation, scopeId, resolution, provision, provisionResource, ownScopeBotWork } = turn;
   let readableHandles: Awaited<ReturnType<typeof deps.acl.handlesForAudience>> | undefined;
-  const mayReadArtifact = async (artifact: FileArtifact, fresh = false): Promise<boolean> => {
+  const mayReadArtifact = async (artifact: FileArtifact, storedById = false): Promise<boolean> => {
+    const libraryReach = storedById && ownScopeBotWork;
     if (
       conversation.audience.every((principal) =>
-        principalEntitledToScope(principal, artifact.ownerScopeId, scopeId, resolution.orgScopeId),
+        principalEntitledToScope(principal, artifact.ownerScopeId, scopeId, resolution.orgScopeId, libraryReach),
       )
     )
       return true;
-    let handles = fresh ? undefined : readableHandles;
+    let handles = storedById ? undefined : readableHandles;
     handles ??= await deps.acl.handlesForAudience(
       tenant,
       conversation.audience,
       scopeId,
       resolution.orgScopeId,
-      entitledScopes,
+      entitledScopes(libraryReach),
     );
-    if (!fresh) readableHandles = handles;
+    if (!storedById) readableHandles = handles;
     return handles.some((handle) => handle.ownerScopeId === artifact.ownerScopeId && handle.fileId === artifact.id);
   };
   const provisionOutbound = (sandboxId?: string) =>

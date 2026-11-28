@@ -2,6 +2,7 @@ import {
   isValidMcpServerId,
   type McpApprovalPolicy,
   type McpServer,
+  type McpServerApp,
   type McpServerAuthMode,
 } from "../../../mcp/mcp-server-store.ts";
 import { isAccountType, oauthCallbackUrl, PROVIDERS } from "../../../connectors/oauth.ts";
@@ -17,10 +18,24 @@ import {
 import { errMessage } from "../../../util/errors.ts";
 import { sendJson } from "../../http.ts";
 import type { ApiCtx } from "../route.ts";
-import { audit, authorizeAdmin, orgScope } from "../shared.ts";
+import { audit, authorizeAdmin, isObj, orgScope } from "../shared.ts";
+import { isToolkitId } from "../../../mcp/connector-apps.ts";
 
 const AUTH_MODES: McpServerAuthMode[] = ["none", "bearer", "client-credentials", "oauth", "oauth-user"];
 const APPROVAL_POLICIES: McpApprovalPolicy[] = ["annotations", "all", "none"];
+
+function parseApps(value: unknown): McpServerApp[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const apps = value.map((app): McpServerApp | null => {
+    if (!isObj(app)) return null;
+    const connectUrl = httpsUrl(app.connectUrl);
+    const name = typeof app.name === "string" ? app.name.trim() : "";
+    if (!isToolkitId(app.toolkit) || !name || !connectUrl) return null;
+    return { toolkit: app.toolkit, name, connectUrl };
+  });
+  return apps.every((app) => app !== null) ? apps : null;
+}
 
 async function actor(ctx: ApiCtx) {
   const scope = orgScope(ctx.deps);
@@ -38,7 +53,6 @@ function redact(server: McpServer): Omit<McpServer, "bearerToken" | "clientSecre
 export async function getMcpServers(ctx: ApiCtx): Promise<void> {
   const authorized = await actor(ctx);
   if (!authorized) return;
-  if (!ctx.deps.mcpServers) return sendJson(ctx.res, 404, { error: "not_found" });
   audit(ctx, {
     principalId: authorized.id,
     action: "mcp-servers.read",
@@ -48,7 +62,7 @@ export async function getMcpServers(ctx: ApiCtx): Promise<void> {
   const servers = await ctx.deps.mcpServers.list();
   return sendJson(ctx.res, 200, {
     servers: servers.map(redact),
-    tools: (await ctx.deps.mcpToolService?.toolDefs())?.map(
+    tools: (await ctx.deps.mcpToolService.toolDefs())?.map(
       ({ name, serverId, description, readOnly, needsApproval }) => ({
         name,
         serverId,
@@ -63,7 +77,6 @@ export async function getMcpServers(ctx: ApiCtx): Promise<void> {
 export async function putMcpServer(ctx: ApiCtx): Promise<void> {
   const authorized = await actor(ctx);
   if (!authorized) return;
-  if (!ctx.deps.mcpServers) return sendJson(ctx.res, 404, { error: "not_found" });
   const id = ctx.params.id ?? "";
   if (!isValidMcpServerId(id)) {
     return sendJson(ctx.res, 400, {
@@ -146,6 +159,13 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
   if (attestAudience === "any" && !attestActor) {
     return sendJson(ctx.res, 400, { error: "bad_request", message: "attestAudience any requires attestActor" });
   }
+  const apps = parseApps(b.apps);
+  if (!apps) {
+    return sendJson(ctx.res, 400, {
+      error: "bad_request",
+      message: "apps must be a list of { toolkit, name, connectUrl (HTTPS) }",
+    });
+  }
   const credentialHost = b.credentialHost ?? (oauthUser || auth === "oauth" ? parsed.hostname : undefined);
   if (oauthUser && typeof credentialHost === "string" && !normalizeHost(credentialHost)) {
     return sendJson(ctx.res, 400, { error: "bad_request", message: "credentialHost must be a valid host name" });
@@ -227,6 +247,7 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
     ...(catalog ? { catalog } : {}),
     ...(attestActor ? { attestActor } : {}),
     ...(attestAudience === "any" ? { attestAudience } : {}),
+    ...(apps.length ? { apps } : {}),
     readOnly: b.readOnly === true,
     enabled: b.enabled !== false,
     updatedAt: Date.now(),
@@ -285,7 +306,6 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
 export async function deleteMcpServer(ctx: ApiCtx): Promise<void> {
   const authorized = await actor(ctx);
   if (!authorized) return;
-  if (!ctx.deps.mcpServers) return sendJson(ctx.res, 404, { error: "not_found" });
   const id = ctx.params.id ?? "";
   if (!(await ctx.deps.mcpServers.get(id))) return sendJson(ctx.res, 404, { error: "not_found" });
   await ctx.deps.mcpServers.delete(id);

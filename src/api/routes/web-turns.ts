@@ -5,13 +5,13 @@ import { LIVE_EDIT_PUBLISH_DELAY_MS } from "../../deploy/live-edits.ts";
 const FAILURE_HEADER_LINES = 5;
 import { isSubagentThreadRef } from "../../sessions/session-syscalls.ts";
 import type { TurnRequest } from "../../types.ts";
-import { sendJson } from "../http.ts";
+import { refuseImpersonated, sendJson } from "../http.ts";
 import { inboxView } from "./inbox.ts";
 import { inboxPreviewEnabled } from "./loops.ts";
-import { postRunSignal, postTurn } from "./turns.ts";
+import { CLIENT_RESULT_MAX_BODY_BYTES, postRunSignal, postTurn } from "./turns.ts";
 import { isObj } from "./shared.ts";
-import { ownsWebThread } from "../../directory/person.ts";
-import type { ApiCtx, Route } from "./route.ts";
+import { ownsWebThread, samePerson } from "../../directory/person.ts";
+import { type ApiCtx, type Route, tenantOf } from "./route.ts";
 
 type WebConversation = TurnRequest["conversation"];
 type Refusal = { error: string; message: string };
@@ -113,7 +113,7 @@ function appEditNote(slug: string, liveEdits: boolean, failedPublish: string | u
     ? `changes show in their tab within about a second and are saved, and a version publishes by itself ${LIVE_EDIT_PUBLISH_DELAY_MS / 60_000} minutes after the last change`
     : "each change is saved and published as a new version, which takes longer to show (the tool returns once it is live)";
   const failed = failedPublish
-    ? ` The last automatic publish of this app failed, so it is still running the saved edits. The deployment's savedEdits.publishFailure has the whole error; its last lines: ${failedPublish}`
+    ? ` The last automatic publish of this app failed, so it is still running the saved edits. The app's savedEdits.publishFailure has the whole error; its last lines: ${failedPublish}`
     : "";
   return `The person is looking at their running app ${JSON.stringify(slug)} in their browser tab, with this chat beside it. Requests refer to that app. Edit it with app_files: ${shows}. Do not clone the source, run a local preview, browser-test, or read the publish skill unless they ask or the change needs something app_files cannot do (installing packages, running scripts), in which case the shell and the app's git remote still work. Reply in one short line saying what changed. This context does not grant additional permissions.${failed}`;
 }
@@ -128,10 +128,10 @@ async function webTurnBase(
   const displayName = ctx.actor?.n;
   const appSlug = appEditSlug(threadRef, user);
   const inbox = threadRef === `web:${user}:inbox` ? await inboxContext(ctx) : undefined;
-  const liveEdit = appSlug ? await ctx.app.deploymentLiveEdit(appSlug) : null;
+  const liveEdit = appSlug ? await ctx.app.appLiveEdit(appSlug) : null;
   const failure = liveEdit?.draft?.failure;
   const failedPublish =
-    appSlug && failure && (await ctx.app.canManageDeployment(appSlug, { actorId: user }))
+    appSlug && failure && (await ctx.app.canManageApp(appSlug, { actorId: user }))
       ? failure.trimEnd().split("\n").slice(-FAILURE_HEADER_LINES).join("\n")
       : undefined;
   return {
@@ -139,7 +139,7 @@ async function webTurnBase(
     clientSurface: clientSurfaceOf(ctx.req.headers),
     actor: { externalId: user, ...(displayName ? { displayName } : {}) },
     conversation,
-    origin: { kind: "human" },
+    origin: ctx.actor?.imp ? { kind: "direct" } : { kind: "human" },
     deliveryTarget: threadRef,
     ...(inbox ? { conversationHeader: inbox } : {}),
     ...(appSlug ? { conversationHeader: appEditNote(appSlug, liveEdit !== null, failedPublish) } : {}),
@@ -194,6 +194,7 @@ async function webTurn(ctx: ApiCtx): Promise<void> {
   const threadRef = webThreadRef(p.threadRef) ?? `web:${user}:default`;
   const attachments = attachmentsOf(p.attachments);
   const approval = approvalOf(p.approval);
+  if (approval && ctx.actor?.imp) return refuseImpersonated(ctx.res);
   const proactiveOpener = p.proactiveOpener === true;
   if (!text.trim() && attachments.length === 0 && !approval && !proactiveOpener)
     return sendJson(ctx.res, 400, { error: "empty message" });
@@ -201,6 +202,13 @@ async function webTurn(ctx: ApiCtx): Promise<void> {
   const resolved = await resolveWebConversation(ctx, user, threadRef, scope, trimmed(p.channelName, 200));
   if ("error" in resolved) return sendJson(ctx.res, 403, resolved);
   const privateConversation = ownsWebThread(threadRef, user) && resolved.conversation.kind === "dm";
+  const ephemeral = p.ephemeral === true;
+  if (ephemeral && (!privateConversation || ctx.actor?.imp))
+    return sendJson(ctx.res, 403, { error: "forbidden", message: "ephemeral chats are only available in your own DM" });
+  if (ephemeral) {
+    const existing = await ctx.deps.sessions.getByThread(threadRef);
+    if (existing && !existing.ephemeral) return sendJson(ctx.res, 409, { error: "not_ephemeral" });
+  }
   const idempotencyKey = namespacedSendKey(user, p.idempotencyKey);
   const desktopClientId =
     typeof p.desktopClientId === "string" && p.desktopClientId.length === 36 ? p.desktopClientId : undefined;
@@ -212,10 +220,12 @@ async function webTurn(ctx: ApiCtx): Promise<void> {
     ...(typeof p.thinkingLevel === "string" && p.thinkingLevel ? { thinkingLevel: p.thinkingLevel } : {}),
     ...(typeof p.fastMode === "boolean" ? { fastMode: p.fastMode } : {}),
     ...(timezone ? { timezone } : {}),
-    ...(privateConversation && Array.isArray(p.clientTools) ? { clientTools: p.clientTools } : {}),
+    ...(privateConversation && !ctx.actor?.imp && Array.isArray(p.clientTools) ? { clientTools: p.clientTools } : {}),
     ...(privateConversation && surfaceBriefing ? { surfaceBriefing } : {}),
     ...(attachments.length ? { attachments } : {}),
     ...(approval ? { approval } : {}),
+    ...(p.declinePendingApprovals === true && !approval && !ctx.actor?.imp ? { declinePendingApprovals: true } : {}),
+    ...(ephemeral ? { ephemeral: true } : {}),
     ...(proactiveOpener ? { proactiveOpener: true } : {}),
     ...(desktopClientId && !proactiveOpener ? { desktopClientId } : {}),
     ...(idempotencyKey ? { idempotencyKey } : {}),
@@ -227,19 +237,18 @@ async function visibleApprovalThread(ctx: ApiCtx, user: string, threadRef: strin
   if (ownsWebThread(threadRef, user)) return true;
   const found =
     typeof sessionId === "string" && sessionId
-      ? await ctx.app.getSessionForViewer(sessionId, user, { tailTurns: 1 })
+      ? await ctx.app.getSessionForViewer(sessionId, { actorId: user }, { tailTurns: 1 })
       : null;
   if (!found) return false;
-  if (!threadRef.startsWith("swarm:") && !isSubagentThreadRef(threadRef)) return true;
-  return (
-    (!threadRef.startsWith("swarm:") || found.session.surface === "swarm") && found.session.threadRef === threadRef
-  );
+  if (threadRef.startsWith("swarm:") && found.session.surface !== "swarm") return false;
+  return found.session.threadRef === threadRef;
 }
 
 async function webApproval(ctx: ApiCtx): Promise<void> {
   const { res } = ctx;
   const user = ctx.actor?.p;
   if (!user) return sendJson(res, 401, { error: "unauthorized" });
+  if (ctx.actor?.imp) return refuseImpersonated(res);
   const requestId = ctx.params.requestId!;
   if (!requestId || requestId.includes("/")) return sendJson(res, 404, { error: "not_found" });
   const p = isObj(ctx.body) ? ctx.body : {};
@@ -248,15 +257,18 @@ async function webApproval(ctx: ApiCtx): Promise<void> {
   if (!record) return sendJson(res, 404, { error: "not_found" });
   const request = record.request;
   const threadRef = typeof request?.conversation?.threadRef === "string" ? request.conversation.threadRef : "";
-  const delegated = threadRef.startsWith("swarm:") || isSubagentThreadRef(threadRef);
-  if (!request || (!threadRef.startsWith("web:") && !delegated) || request.actor?.externalId !== user)
-    return sendJson(res, 404, { error: "not_found" });
+  if (!request || !samePerson(request.actor?.externalId, user)) return sendJson(res, 404, { error: "not_found" });
+  if (request.surfaceOrigin?.audience === "external" && request.conversation.kind !== "dm")
+    return sendJson(res, 403, {
+      error: "forbidden",
+      message: "Continue this request privately instead of resuming a shared approval.",
+    });
   if (/^web:.+:inbox$/.test(threadRef)) {
     const resolved = await resolveWebConversation(ctx, user, threadRef);
     if ("error" in resolved) return sendJson(res, 403, resolved);
     if (request.conversation.kind !== "dm") return sendJson(res, 403, { error: "forbidden_scope" });
   }
-  if (!(await visibleApprovalThread(ctx, user, threadRef, record.sessionId)))
+  if (!samePerson(record.cardTo, user) && !(await visibleApprovalThread(ctx, user, threadRef, record.sessionId)))
     return sendJson(res, 404, { error: "not_found" });
   const { idempotencyKey: _stored, ...replay } = request;
   const idempotencyKey = namespacedSendKey(user, p.idempotencyKey);
@@ -273,6 +285,7 @@ async function webRunSignal(ctx: ApiCtx): Promise<void> {
   if (!user) return sendJson(ctx.res, 401, { error: "unauthorized" });
   const p = isObj(ctx.body) ? ctx.body : {};
   const kind = typeof p.kind === "string" ? p.kind : "";
+  if ((kind === "steer" || kind === "client_result") && ctx.actor?.imp) return refuseImpersonated(ctx.res);
   const text = typeof p.text === "string" ? p.text : undefined;
   const threadRef = webThreadRef(p.threadRef);
   let request: TurnRequest | undefined;
@@ -286,17 +299,36 @@ async function webRunSignal(ctx: ApiCtx): Promise<void> {
     ...ctx,
     body: {
       kind,
-      ...(kind === "client_result" ? { callId: p.callId, result: p.result, desktopClientId: p.desktopClientId } : {}),
+      ...(kind === "client_result" ? { callId: p.callId, result: p.result } : {}),
       ...(text !== undefined ? { text } : {}),
       ...(request ? { request } : {}),
       ...(typeof p.queuedRunId === "string" ? { queuedRunId: p.queuedRunId } : {}),
       ...(kind === "abort" && p.tree === true ? { tree: true } : {}),
+      ...(kind === "steer" && p.remark === true ? { remark: true } : {}),
     },
   });
 }
 
+async function webDeleteEphemeral(ctx: ApiCtx): Promise<void> {
+  const user = ctx.actor?.p;
+  if (!user) return sendJson(ctx.res, 401, { error: "unauthorized" });
+  if (ctx.actor?.imp) return refuseImpersonated(ctx.res);
+  const threadRef = webThreadRef(ctx.url.searchParams.get("threadRef"));
+  if (!threadRef || !ownsWebThread(threadRef, user)) return sendJson(ctx.res, 403, { error: "forbidden" });
+  const result = await ctx.app.deleteEphemeralSession(tenantOf(ctx), threadRef, user);
+  return sendJson(ctx.res, 200, result);
+}
+
 export const webTurnRoutes: ReadonlyArray<Route<ApiCtx>> = [
   { method: "POST", path: "/v1/web/turn", browser: "embed", actor: "person", auth: "source", handle: webTurn },
+  {
+    method: "DELETE",
+    path: "/v1/web/ephemeral",
+    browser: "embed",
+    actor: "person",
+    auth: "source",
+    handle: webDeleteEphemeral,
+  },
   {
     method: "POST",
     path: "/v1/web/approvals/:requestId",
@@ -311,7 +343,7 @@ export const webTurnRoutes: ReadonlyArray<Route<ApiCtx>> = [
     browser: "embed",
     actor: "person",
     auth: "source",
-    maxBodyBytes: 6_000_000,
+    maxBodyBytes: CLIENT_RESULT_MAX_BODY_BYTES,
     handle: webRunSignal,
   },
 ];

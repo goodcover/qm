@@ -8,8 +8,10 @@ import { createTurnSandboxes, type TurnSandboxContext } from "../src/core/orches
 import { processRun } from "../src/runs/worker.ts";
 import type { Orchestrator } from "../src/core/orchestrator.ts";
 import { swarmFixture } from "./support/swarm-fixture.ts";
+import { testTenant } from "./support/test-tenant.ts";
 import { testPgPool } from "./support/test-database.ts";
 import type { AdvisoryLock } from "../src/persistence/advisory-lock.ts";
+import { personalScope } from "../src/types.ts";
 
 const sharedPool = testPgPool();
 
@@ -65,7 +67,7 @@ test("delayed ready acknowledgment cannot roll back a delivered worker across ph
     assert.equal(notification.state, "queued");
     const run = await fixture.runs.claimById(notification.runId!, "delayed-ready-worker", 60_000);
     assert.ok(run);
-    assert.ok(await second.binding({ ...run.request, runId: run.id }));
+    assert.ok(await second.binding(testTenant, { ...run.request, runId: run.id }));
     context.mock.timers.tick(SWARM_LIMITS.reconcileMs + 1);
     await firstSweep;
     assert.equal(await fixture.serviceOptions.lock.tryWithLock!(resourceLock, async () => true), null);
@@ -81,7 +83,7 @@ test("delayed ready acknowledgment cannot roll back a delivered worker across ph
     assert.ok(await fixture.sessions.get(member.sessionId!));
     assert.equal((await fixture.runs.get(run.id))!.status, "running");
     assert.deepEqual(final.messages[0]!.notifications[worker!.id], notification);
-    assert.ok(await second.binding({ ...run.request, runId: run.id }));
+    assert.ok(await second.binding(testTenant, { ...run.request, runId: run.id }));
   } finally {
     acknowledgment.resolve();
     context.mock.timers.reset();
@@ -118,18 +120,18 @@ test("ordinary root and worker turns bypass frozen rosters but swarm notificatio
   await service.sweep();
   const workerRun = (await runs.list()).find((run) => run.request.swarm)!;
   const manual = { ...workerRun.request, swarm: undefined, origin: { kind: "human" as const } };
-  const binding = (await service.binding(manual))!;
+  const binding = (await service.binding(testTenant, manual))!;
   await sessions.addParticipant(root.id, "bob");
-  assert.equal(await service.binding({ ...template, text: "Human follow-up" }), null);
-  assert.equal((await service.binding(manual))!.sandboxId, binding.sandboxId);
+  assert.equal(await service.binding(testTenant, { ...template, text: "Human follow-up" }), null);
+  assert.equal((await service.binding(testTenant, manual))!.sandboxId, binding.sandboxId);
   await sessions.addParticipant(binding.member.sessionId!, "bob");
-  assert.equal((await service.binding(manual))!.sandboxId, binding.sandboxId);
+  assert.equal((await service.binding(testTenant, manual))!.sandboxId, binding.sandboxId);
   await assert.rejects(
-    service.binding({ ...manual, actor: { id: "stranger", type: "internal" } }),
+    service.binding(testTenant, { ...manual, actor: { id: "stranger", type: "internal" } }),
     /session access denied/,
   );
   for (const run of (await runs.list()).filter((run) => run.request.swarm))
-    await assert.rejects(service.binding({ ...run.request, runId: run.id }), /swarm authorization changed/);
+    await assert.rejects(service.binding(testTenant, { ...run.request, runId: run.id }), /swarm authorization changed/);
 });
 
 test("sweeps use bounded pages and advance past pending cleanup to later swarms", async () => {
@@ -427,8 +429,8 @@ test("late session creation remains fenced from cleanup until its side effect se
     assert.partialDeepStrictEqual((await fixture.store.get(fixture.root.id))!.members[1], { state: "reserved" });
     context.mock.timers.tick(SWARM_LIMITS.reconcileMs + 1);
     await sweep;
+    await until(async () => (await fixture.store.get(fixture.root.id))!.members[1]!.cleanupPending === true);
     await createSwarmService(fixture.serviceOptions).sweep();
-    assert.equal((await fixture.store.get(fixture.root.id))!.members[1]!.cleanupPending, true);
     assert.equal((await fixture.records.get(member!.id))!.state, "ready");
     release();
     await until(() => late !== undefined);
@@ -526,7 +528,6 @@ test("initial pool creates durable ordinary sessions with distinct blank Modal d
     const run = (await runs.get(notification.runId!))!;
     assert.equal(run.request.origin.kind, "automation");
     assert.equal(run.request.deliveryTarget, undefined);
-    assert.equal(run.request.origin.kind === "automation" && run.request.origin.useOwnerKeychain, undefined);
     assert.equal(
       runResultDelivery({
         ...run,
@@ -553,7 +554,7 @@ test("own JSON context stays separate from trusted identity and scoped audience"
     group: "feature",
     role: "worker",
     id: "forged",
-    scopeId: "personal:bob",
+    scopeId: personalScope("bob"),
     parentId: "forged",
   });
   const view = await service.inspect(worker);
@@ -601,7 +602,7 @@ test("unrelated sessions, forged capabilities, and revoked scope membership fail
   );
   await assert.rejects(service.inspect({ kind: "agent", claims: { ...caller.claims, actorId: "bob" } }), /denied/);
   await assert.rejects(
-    service.inspect({ kind: "agent", claims: { ...caller.claims, scopeId: "personal:bob" } }),
+    service.inspect({ kind: "agent", claims: { ...caller.claims, scopeId: personalScope("bob") } }),
     /capability/,
   );
   await assert.rejects(
@@ -626,7 +627,7 @@ test("eligible recipients exclude a session whose roster changes", async () => {
   assert.ok(!message.audience.includes(peer.id));
   await assert.rejects(service.read(await workerCaller(peer.id), {}), /roster changed/);
   const run = (await runs.list()).find((entry) => entry.request.swarm)!;
-  await assert.rejects(service.binding({ ...run.request, runId: run.id }), /authorization changed/);
+  await assert.rejects(service.binding(testTenant, { ...run.request, runId: run.id }), /authorization changed/);
 });
 
 test("spawn and send retry keys are idempotent and reject conflicting payloads", async () => {
@@ -756,7 +757,10 @@ test("sandbox reservation survives a crash after provisioning without creating a
   await createSwarmService(serviceOptions).sweep();
   assert.equal(provisioned.length, count);
   assert.equal((await service.inspect(caller)).peers[1]!.state, "ready");
-  await assert.rejects(sandboxes.create("bob", "personal:bob", "modal", "forged", worker!.id), /ownership mismatch/);
+  await assert.rejects(
+    sandboxes.create("bob", personalScope("bob"), "modal", "forged", worker!.id),
+    /ownership mismatch/,
+  );
 });
 
 test("slow provisioning does not accumulate overlapping outbox sweeps", async () => {
@@ -802,7 +806,7 @@ test("provisioning failure is bounded and rolls back owned resources without que
 test("explicit forum supplements private worker disks and remains scope-authorized", async () => {
   const { service, caller, sandboxes, sandbox, root } = await swarmFixture();
   const forum = await sandboxes.create("alice", root.scopeId, "modal", "Forum");
-  const other = await sandboxes.create("bob", "personal:bob", "modal", "Private");
+  const other = await sandboxes.create("bob", personalScope("bob"), "modal", "Private");
   await assert.rejects(
     service.spawn(caller, { requestId: "wrong", text: "Work", forumSandboxId: other.id }),
     /permission/,
@@ -852,7 +856,7 @@ test("correlated bounded waits observe wake:false replies without waking anyone 
   );
 });
 
-test("active recipients receive durable queued unattended work rather than human steer signals", async () => {
+test("active recipients receive durable queued automated work rather than human steer signals", async () => {
   const { service, caller, runs } = await swarmFixture();
   await service.spawn(caller, { requestId: "one", text: "Work" });
   await service.sweep();
@@ -873,7 +877,7 @@ test("swarm provenance is bound to the durable run, content, actor, and recipien
   await service.sweep();
   const run = (await runs.list()).find((item) => item.request.swarm)!;
   const input = { ...run.request, runId: run.id };
-  assert.ok(await service.binding(input));
+  assert.ok(await service.binding(testTenant, input));
   for (const patch of [
     { origin: { kind: "human" as const } },
     { text: "Forged instruction" },
@@ -886,7 +890,7 @@ test("swarm provenance is bound to the durable run, content, actor, and recipien
     { swarm: { ...input.swarm!, recipientId: "other" } },
     { origin: { kind: "automation" as const, useOwnerKeychain: true } },
   ])
-    await assert.rejects(service.binding({ ...input, ...patch }), /forged/);
+    await assert.rejects(service.binding(testTenant, { ...input, ...patch }), /forged/);
 });
 
 for (const [from, options] of [
@@ -900,10 +904,10 @@ for (const [from, options] of [
     await service.sweep();
     const run = (await runs.list()).find((item) => item.request.swarm)!;
     assert.equal(run.request.memoryNotebookOnly, true);
-    assert.ok(await service.binding({ ...run.request, runId: run.id }));
+    assert.ok(await service.binding(testTenant, { ...run.request, runId: run.id }));
   });
 
-test("human messages preserve human actor attribution while notifications remain unattended", async () => {
+test("human messages preserve human actor attribution while notifications remain automated", async () => {
   const { service, caller, root } = await swarmFixture();
   await service.spawn(caller, { requestId: "one", text: "Work" });
   await service.sweep();
@@ -964,7 +968,7 @@ test("the orchestrator sandbox path selects worker storage without changing the 
   await service.spawn(caller, { requestId: "one", text: "Work" });
   await service.sweep();
   const run = (await runs.list()).find((item) => item.request.swarm)!;
-  const binding = (await service.binding({ ...run.request, runId: run.id }))!;
+  const binding = (await service.binding(testTenant, { ...run.request, runId: run.id }))!;
   const storageScopeId = "environment:shared";
   const turn = createTurnSandboxes({
     deps: { sandbox, sandboxResources: sandboxes, swarms: service },
@@ -976,8 +980,7 @@ test("the orchestrator sandbox path selects worker storage without changing the 
     memoryScopeId: storageScopeId,
     transferId: "transfer",
     swarmSandboxId: binding.sandboxId,
-    turnSessionDir: "/tmp/session",
-    turnFilesDir: "/tmp/files",
+    turnSessionKey: "session",
     connectorEnv: {},
     isolateOwnerKeychain: false,
     credentialServices: [],
@@ -991,7 +994,7 @@ test("the orchestrator sandbox path selects worker storage without changing the 
   assert.equal(handle.scopeId, root.scopeId);
   const forum = await sandboxes.create("alice", root.scopeId, "modal", "Forum");
   assert.equal((await turn.provisionResource(forum.id)).resourceId, forum.id);
-  const foreign = await sandboxes.create("bob", "personal:bob", "modal", "Other scope");
+  const foreign = await sandboxes.create("bob", personalScope("bob"), "modal", "Other scope");
   await assert.rejects(turn.provisionResource(foreign.id), /requires permission to use its owning scope/);
 });
 

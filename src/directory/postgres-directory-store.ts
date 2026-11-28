@@ -15,13 +15,16 @@ import {
 } from "./directory-store.ts";
 import { createDirectorySync } from "./directory-sync.ts";
 import {
+  EMAIL_MEMBER_TENANTS,
   EMAIL_USER_TENANTS,
   PRINCIPAL_ADMIN_TENANTS,
+  PRINCIPAL_MEMBER_TENANTS,
   PRINCIPAL_TENANTS,
   PRINCIPAL_USER_TENANTS,
 } from "../tenants/lookup.ts";
 import { tenantTables } from "../tenants/migrations.ts";
 import { withTenant } from "../tenants/context.ts";
+import { APP_HOSTS_KEY } from "../tenants/app-handle.ts";
 
 const PREVIOUS_SCHEMA = "directory/store/0005";
 
@@ -109,9 +112,10 @@ function memberRow(r: Record<string, unknown>): DirectoryMember {
     type: r.type as PrincipalType,
     ...(r.slack_id ? { slackId: r.slack_id as string } : {}),
     ...(r.avatar_url ? { avatarUrl: r.avatar_url as string } : {}),
+    ...(typeof r.is_bot === "boolean" ? { isBot: r.is_bot } : {}),
   };
 }
-const MEMBER_COLS = "principal_id, display_name, type, slack_id, avatar_url";
+const MEMBER_COLS = "principal_id, display_name, type, slack_id, avatar_url, is_bot";
 function channelRow(r: Record<string, unknown>): DirectoryChannel {
   return {
     channelId: r.channel_id as string,
@@ -173,6 +177,29 @@ END $tenants_for_email$`,
   },
   PRINCIPAL_USER_TENANTS,
   EMAIL_USER_TENANTS,
+  {
+    id: "directory/store/0011-group-surface",
+    statements: [
+      "ALTER TABLE directory_groups ADD COLUMN surface TEXT NOT NULL DEFAULT 'slack'",
+      "ALTER TABLE directory_groups ALTER COLUMN surface DROP DEFAULT",
+    ],
+  },
+  {
+    id: "directory/store/0012-member-is-bot",
+    statements: ["ALTER TABLE directory_members ADD COLUMN is_bot BOOLEAN"],
+  },
+  {
+    id: "directory/store/0013-member-slack-id-index",
+    statements: [
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS directory_members_slack_id ON directory_members (org_id, slack_id)",
+    ],
+  },
+  {
+    id: "directory/store/0014-meta-app-icon",
+    statements: ["ALTER TABLE directory_meta ADD COLUMN app_icon_url TEXT"],
+  },
+  PRINCIPAL_MEMBER_TENANTS,
+  EMAIL_MEMBER_TENANTS,
 ];
 
 const rosterCoversAudience = (channel: { is_external?: unknown }) => channel.is_external !== true;
@@ -190,7 +217,13 @@ function groupMembershipOf(row: Record<string, unknown>): boolean | undefined {
 
 export function createPostgresDirectoryStore(connectionString: string): DirectoryStore {
   const orgId = configOrgId();
-  const { q, pool } = createPgPool(connectionString, DIRECTORY_MIGRATIONS);
+  const pg = createPgPool(connectionString, DIRECTORY_MIGRATIONS);
+  const { q, pool } = pg;
+
+  async function tenantFrom(lookup: "qm_tenant_for_app_handle" | "qm_tenant_for_app_host", key: string) {
+    const rows = await q(`SELECT ${lookup}($1)::text AS id`, [key]);
+    return typeof rows[0]?.id === "string" ? rows[0].id : undefined;
+  }
 
   async function getMany(principalIds: readonly string[]): Promise<Map<string, DirectoryMember>> {
     if (!principalIds.length) return new Map();
@@ -304,7 +337,7 @@ export function createPostgresDirectoryStore(connectionString: string): Director
     if (!groupIds.length) return rosters;
     const rows = await q(
       `SELECT group_row.group_id, roster.principal_id AS roster_principal_id,
-              member.principal_id, member.display_name, member.type, member.slack_id, member.avatar_url
+              member.principal_id, member.display_name, member.type, member.slack_id, member.avatar_url, member.is_bot
        FROM directory_groups group_row
        JOIN directory_group_members roster
          ON roster.org_id = group_row.org_id AND roster.group_id = group_row.group_id
@@ -351,8 +384,11 @@ export function createPostgresDirectoryStore(connectionString: string): Director
   return {
     ...createDirectorySync({ q, pool, orgId }),
     async meta() {
-      const rows = await q("SELECT workspace_url FROM directory_meta WHERE org_id = $1", [orgId]);
-      return { workspaceUrl: (rows[0]?.workspace_url as string | null) ?? null };
+      const rows = await q("SELECT workspace_url, app_icon_url FROM directory_meta WHERE org_id = $1", [orgId]);
+      return {
+        workspaceUrl: (rows[0]?.workspace_url as string | null) ?? null,
+        appIconUrl: (rows[0]?.app_icon_url as string | null) ?? null,
+      };
     },
 
     async tenantsForEmail(email) {
@@ -367,29 +403,17 @@ export function createPostgresDirectoryStore(connectionString: string): Director
       return branded(rows);
     },
 
-    async tenantForAppHandle(handle) {
-      const rows = await q("SELECT qm_tenant_for_app_handle($1)::text AS id", [handle]);
-      return typeof rows[0]?.id === "string" ? rows[0].id : undefined;
-    },
+    tenantForAppHost: (label) => tenantFrom("qm_tenant_for_app_host", label),
 
     async setAppHandle(handle) {
       try {
         await q("SELECT qm_set_tenant_handle($1)", [handle]);
         return "ok";
       } catch (error) {
-        if ((error as { code?: string }).code === "23505") return "taken";
+        const { code, constraint } = error as { code?: string; constraint?: string };
+        if (code === "23505") return constraint === APP_HOSTS_KEY ? "app_taken" : "taken";
         throw error;
       }
-    },
-
-    async trustedClientFor(tenant) {
-      const [row] = await withTenant(tenant, () =>
-        q("SELECT settings->'oidcClient' AS client FROM tenants WHERE id = $1", [tenant]),
-      );
-      const client = row?.client as { clientId?: unknown; clientSecret?: unknown } | null | undefined;
-      return typeof client?.clientId === "string" && typeof client.clientSecret === "string"
-        ? { clientId: client.clientId, clientSecret: client.clientSecret }
-        : undefined;
     },
 
     async channelMember(channelId, principalId) {
@@ -431,16 +455,17 @@ export function createPostgresDirectoryStore(connectionString: string): Director
       return rows.length > 0 ? (rows[0]!.is_private as boolean) : undefined;
     },
 
-    async resolveGroupByParticipants(participants) {
+    async resolveGroupByParticipants(participants, surface) {
       const key = groupParticipantsKey(participants);
       if (!key) return { kind: "none" };
       const rows = await q(
-        `SELECT group_id FROM directory_group_members
-         WHERE org_id = $1
-         GROUP BY group_id
-         HAVING string_agg(DISTINCT principal_id, ',' ORDER BY principal_id) = $2
+        `SELECT m.group_id FROM directory_group_members m
+         JOIN directory_groups g ON g.org_id = m.org_id AND g.group_id = m.group_id AND g.surface = $3
+         WHERE m.org_id = $1
+         GROUP BY m.group_id
+         HAVING string_agg(DISTINCT m.principal_id, ',' ORDER BY m.principal_id) = $2
          LIMIT 1`,
-        [orgId, key],
+        [orgId, key, surface],
       );
       return rows.length ? { kind: "one", groupId: rows[0]!.group_id as string } : { kind: "none" };
     },
@@ -467,7 +492,7 @@ export function createPostgresDirectoryStore(connectionString: string): Director
       if (kind === "group") return (await readGroupRosters([id])).get(id);
       const rows = await q(
         `SELECT channel.roster_known, channel.is_external, roster.principal_id AS roster_principal_id,
-                member.principal_id, member.display_name, member.type, member.slack_id
+                member.principal_id, member.display_name, member.type, member.slack_id, member.is_bot
          FROM directory_channels channel
          LEFT JOIN directory_channel_members roster
            ON roster.org_id = channel.org_id AND roster.channel_id = channel.channel_id
@@ -499,6 +524,20 @@ export function createPostgresDirectoryStore(connectionString: string): Director
     async list() {
       const rows = await q(`SELECT ${MEMBER_COLS} FROM directory_members WHERE org_id = $1`, [orgId]);
       return rows.map(memberRow);
+    },
+
+    async teammateName(tenant, principalId) {
+      const ids = rosterIds(principalId);
+      const rows = await pg.forTenant(tenant).q(
+        `SELECT btrim(display_name) AS name FROM directory_members
+         WHERE tenant_id = $1 AND org_id = $2 AND type = 'internal' AND is_bot IS NOT TRUE
+           AND btrim(display_name) <> ''
+           AND NOT (principal_id = ANY($3::text[]) OR lower(principal_id) = ANY($3::text[])
+             OR coalesce(slack_id, '') = ANY($3::text[]))
+         ORDER BY display_name_lc LIMIT 1`,
+        [tenant.id, orgId, ids],
+      );
+      return (rows[0]?.name as string | undefined) ?? null;
     },
 
     async listChannels() {

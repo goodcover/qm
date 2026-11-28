@@ -62,11 +62,11 @@ function fakeKeychain(state: FakeKeychainState): Keychain {
       materialized: { ownerId: string; service: string; files: CredentialFile[]; writeback?: boolean },
       files: CredentialFile[],
     ): ReturnType<Keychain["updateFiles"]> {
-      if (!materialized.writeback) return [];
+      if (!materialized.writeback) return { overruled: [] };
       state.saves.push({ ownerId: materialized.ownerId, service: materialized.service, files });
       state.files = files;
       state.meta = { ...state.meta, fingerprint: `f${state.saves.length}`, updatedAt: state.saves.length };
-      return [];
+      return { overruled: [] };
     },
   } as unknown as Keychain;
 }
@@ -275,7 +275,7 @@ test("a company refresh cannot overwrite a login replaced immediately before the
         files: credFiles(authJson("acct", FRESH_EXP, "replacement-refresh")),
       });
       const kept = await update(baseline, files);
-      overruled.push(kept);
+      overruled.push(kept.overruled);
       return kept;
     },
   );
