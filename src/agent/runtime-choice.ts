@@ -18,7 +18,7 @@ export const NON_INTERACTIVE_THINKING_LEVEL = "xhigh";
 export const NON_INTERACTIVE_FAST_MODE = false;
 
 export function turnModelOptions(input: {
-  triggered: boolean;
+  automated: boolean;
   surface?: string;
   infrequentCron?: boolean;
   thinkingLevel?: string;
@@ -28,7 +28,7 @@ export function turnModelOptions(input: {
   fastMode?: boolean;
 } {
   const chatDefaults = infrequentCronTurn(input);
-  const nonInteractiveDefaults = input.triggered && !chatDefaults && turnRuntimePurpose(input) !== "cron";
+  const nonInteractiveDefaults = input.automated && !chatDefaults && turnRuntimePurpose(input) !== "cron";
   let thinkingLevel = input.thinkingLevel;
   if (!thinkingLevel && nonInteractiveDefaults) thinkingLevel = NON_INTERACTIVE_THINKING_LEVEL;
   let fastMode = input.fastMode;
@@ -72,6 +72,7 @@ export async function resolveRuntimeChoice(
   requested?: Partial<RuntimeChoice>,
   hydrateModelCatalog?: () => Promise<unknown>,
   purpose?: TurnRuntimePurpose,
+  sessionModelId?: string,
 ): Promise<RuntimeChoice> {
   if (purpose === "infrequentCron") scope = orgScopeId;
   const [orgStored, scopedStored, orgLegacy, scopedLegacy, purposeRuntime] = await Promise.all([
@@ -82,7 +83,13 @@ export async function resolveRuntimeChoice(
     purpose ? config.getPurposeRuntimeDurable(purpose) : undefined,
   ]);
   if (hydrateModelCatalog) {
-    const candidates = [requested?.modelId, purposeRuntime?.modelId, scopedStored?.modelId, orgStored?.modelId];
+    const candidates = [
+      requested?.modelId,
+      purposeRuntime?.modelId,
+      sessionModelId,
+      scopedStored?.modelId,
+      orgStored?.modelId,
+    ];
     if (candidates.some((modelId) => modelId && !resolveModel(modelId))) await hydrateModelCatalog();
   }
   if (purposeRuntime) {
@@ -100,7 +107,12 @@ export async function resolveRuntimeChoice(
   if (purpose === "cron")
     requested = { effortLevel: NON_INTERACTIVE_THINKING_LEVEL, fastMode: NON_INTERACTIVE_FAST_MODE, ...requested };
   const configuredOrg: RuntimeChoice = orgStored ? storedChoice(orgStored) : { modelId: orgLegacy ?? fallback.modelId };
-  const configuredId = requested?.modelId ?? scopedStored?.modelId ?? scopedLegacy ?? configuredOrg.modelId;
+  const sessionStored =
+    sessionModelId && modelSupported(sessionModelId) && !modelUnavailableReason(sessionModelId)
+      ? { modelId: sessionModelId }
+      : undefined;
+  const configuredId =
+    requested?.modelId ?? sessionStored?.modelId ?? scopedStored?.modelId ?? scopedLegacy ?? configuredOrg.modelId;
   const unavailableReason = modelUnavailableReason(configuredId);
   if (unavailableReason) throw new NonRetryableTurnError(`${configuredId}: ${unavailableReason}`);
   const safeFallback = modelSupported(fallback.modelId) ? fallback : { modelId: defaultModel(fallback.modelId) };
@@ -108,6 +120,7 @@ export async function resolveRuntimeChoice(
   let inherited: RuntimeChoice = org;
   if (scopedStored) inherited = storedChoice(scopedStored);
   else if (scopedLegacy) inherited = { modelId: scopedLegacy };
+  if (sessionStored && requested?.modelId === undefined) inherited = sessionStored;
   const choice = { ...inherited, ...requested };
   if (!modelSupported(choice.modelId)) {
     if (requested?.modelId) throw new NonRetryableTurnError(`runtime ${choice.modelId} is not approved`);

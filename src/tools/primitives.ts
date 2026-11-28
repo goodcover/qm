@@ -1,5 +1,4 @@
 import type { Tenant } from "../tenants/context.ts";
-import { trialCronScript, type CronScriptTrial } from "../cron/script.ts";
 import type { AdminToolAccess } from "./admin.ts";
 import type { SelfApiCall } from "./self-api.ts";
 import { parkedOutputKey, TOOL_OUTPUT_RETENTION_DAYS, type ToolOutputStore } from "../sessions/tool-output.ts";
@@ -10,8 +9,8 @@ import {
   processCredentialFiles,
   type ExecutionFileCredential,
 } from "../credentials/execute-files.ts";
-import type { MemoryCaptureMetadata } from "../memory/facts.ts";
 import { disclosedMemory } from "../memory/disclosure.ts";
+import { lookupText } from "../memory/mcp-memory-provider.ts";
 import { MaskedExecutionError, executionSecretEnv, createExactSecretValueMasker } from "../security/secret-masking.ts";
 import { withAbort, withTimeout } from "../util/async.ts";
 import type { RuntimeRequest, RuntimeResult } from "../agent/runtime-types.ts";
@@ -54,7 +53,7 @@ import type {
   BackgroundJobSummary,
 } from "../connectors/background-exec-broker.ts";
 import type { MonitorBroker, BackgroundWatchResult, BackgroundUnwatchResult } from "../monitors/monitor-broker.ts";
-import { deploymentEntrypoint, type DeployService, type DeployFile } from "../deploy/deploy-service.ts";
+import { appEntrypoint, type DeployService, type DeployFile } from "../deploy/deploy-service.ts";
 import { appUrlOf } from "../deploy/deploy-store.ts";
 import { carriesGitMetadata } from "../deploy/deploy-fs.ts";
 import type { LiveEditSaved } from "../deploy/live-edits.ts";
@@ -63,13 +62,17 @@ import type { AclStore } from "../acl/acl-store.ts";
 import type { AuditLog } from "../audit/audit-log.ts";
 import type { OutboundFile } from "../core/attachments.ts";
 import { errMessage, withCleanup } from "../util/errors.ts";
+import { tracePhase } from "../../plugins/chassis/src/error-reporting.ts";
 import { quotedData, trimTrailingSlashes, tryDecodeUtf8 } from "../util/text.ts";
 import type { FileArtifactStore } from "../files/file-artifact-store.ts";
 import type { ScopedConfigStore } from "../resolution/config-store.ts";
 import { MEMORY_FILE, turnAuthority, type MemoryEdit, type MemoryService } from "../memory/memory-service.ts";
+import { brainRefused, providerRef } from "../memory/provider-router.ts";
 import {
+  forgetFacts,
   withProviders,
   writeFacts,
+  type MemoryForget,
   type MemoryProviderProblem,
   type MemoryWrite,
   type OutcomeReport,
@@ -88,10 +91,13 @@ import type {
   ControlErr,
 } from "../api/control-service.ts";
 import type { ShareArtifactRequest, ShareArtifactResult } from "../api/artifact-share.ts";
+import { inTurnSignOff, signOffForget } from "./sign-off.ts";
 import type { Cron, Webhook } from "../triggers/types.ts";
+import type { WebhookPatch } from "../webhooks/webhook-store.ts";
 import type { CapabilityClaims } from "../auth/capability-token.ts";
 import type { VisibleCron } from "../api/app.ts";
 import { createPlaygroundArtifact, type PlaygroundArtifact } from "../playgrounds/playground.ts";
+import { DESKTOP_UNAVAILABLE_TEXT, type DesktopCall } from "../surfaces/desktop-calls.ts";
 
 export interface PublishInput {
   dir?: string;
@@ -220,7 +226,7 @@ export interface ToolContext extends SurfaceToolDeps {
   ): Promise<ExecResult & { scratchReroute?: boolean }>;
   sandboxResources?(
     action: "list" | "create" | "default" | "retire",
-    input?: { backend?: string; name?: string; sandboxId?: string | null; memoryGb?: number },
+    input?: { backend?: string; name?: string; sandboxId?: string | null; memoryGb?: number; image?: string },
   ): Promise<unknown>;
   computerStatus(sandboxId?: string): Promise<ComputerStatus>;
   restartComputer(sandboxId?: string, memoryGb?: number): Promise<void>;
@@ -242,7 +248,7 @@ export interface ToolContext extends SurfaceToolDeps {
   write(path: string, data: string, sandboxId?: string): Promise<void>;
   publish(input: PublishInput): Promise<PublishResult>;
   appFiles?: AppFiles;
-  setDeploymentPublic(id: string, isPublic: boolean): Promise<{ id: string; name?: string; public: boolean }>;
+  setAppPublic(id: string, isPublic: boolean): Promise<{ id: string; name?: string; public: boolean }>;
   createPlayground(input: { title: string; html: string }): Promise<PlaygroundArtifact>;
   memorySearch(
     q: string,
@@ -252,16 +258,18 @@ export interface ToolContext extends SurfaceToolDeps {
   memoryRead(scope?: ScopeId): Promise<string | null>;
   memoryAdd(facts: string[]): Promise<MemoryWrite | null>;
   memoryEdit(edits: MemoryEdit[]): Promise<true | null>;
-  memoryDelete(ids: string[]): Promise<true | null>;
+  memoryDelete(ids: string[], callId: string): Promise<MemoryForget | null>;
   history(q: string, limit?: number): Promise<string[]>;
   historyOpen(seq: number): Promise<string | null>;
   callMcpTool(name: string, args: Record<string, unknown>, approval?: string): Promise<string>;
+  lookupBrain(brain: string, tool: string, args: Record<string, unknown>): Promise<string>;
   mcpToolNeedsApproval(name: string, args: Record<string, unknown>): Promise<boolean>;
   awaitClientResult(
     callId: string,
     timeoutMs: number,
     signal?: AbortSignal,
     toolName?: string,
+    args?: unknown,
   ): Promise<ClientToolResult | "timeout" | "cancelled">;
   backgroundStart(
     command: string,
@@ -327,7 +335,7 @@ export interface ToolContext extends SurfaceToolDeps {
   ): Promise<ControlOk<Record<never, never>> | ControlErr<"not_found" | "forbidden"> | ControlUnavailable>;
   webhookUpdate(
     id: string,
-    action: string,
+    patch: WebhookPatch,
   ): Promise<
     ControlOk<{ webhook: Webhook }> | ControlErr<"not_found" | "forbidden" | "bad_request"> | ControlUnavailable
   >;
@@ -392,6 +400,8 @@ export interface SurfacePostResult {
   message?: string;
   matched?: string;
   attachments?: PostedFileMeta[];
+  ts?: string;
+  notes?: string[];
 }
 
 interface SurfaceReadResult {
@@ -468,7 +478,7 @@ export const CONTROL_UNAVAILABLE: ControlUnavailable = {
 
 export interface ToolContextDeps {
   tenant: Tenant;
-  desktopClientId?: string;
+  desktopCall?: DesktopCall | undefined;
   admin?: AdminToolAccess;
   selfApi?: SelfApiCall;
   sandbox: Sandbox;
@@ -482,7 +492,7 @@ export interface ToolContextDeps {
     authorize?: (access: SandboxAccessPlan) => void,
   ) => Promise<SandboxHandle>;
   accessSandboxResource?: (id: string) => Promise<SandboxAccessPlan>;
-  assertDefaultSandboxUsable?: () => Promise<void>;
+  defaultComputer?: () => Promise<SandboxResource | undefined>;
   boundSandboxId?: string;
   workdir?: string;
   listSkills?: (source?: string) => Promise<SkillResolution[]>;
@@ -515,7 +525,6 @@ export interface ToolContextDeps {
   config?: ScopedConfigStore;
   memory?: MemoryService;
   memoryScopeId?: ScopeId;
-  memoryCaptureMetadata?: () => MemoryCaptureMetadata;
   memoryAccess?: { write?: ScopeId; read: ScopeId[]; notebookOnly?: true };
   mcp?: McpToolService;
   audienceScopeId?: ScopeId;
@@ -542,6 +551,7 @@ export interface ToolContextDeps {
   attach?: AttachFiles;
   sessionSyscalls?: SessionSyscalls;
   humanTurn?: boolean;
+  personAuthority?: boolean;
   toolOutput?: ToolOutputStore;
   sessionId?: string;
 }
@@ -650,11 +660,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
 
   const runId = deps.runId;
 
-  const trialOn =
-    (tools: Pick<ToolContext, "execute">): CronScriptTrial =>
-    (script) =>
-      trialCronScript(script, (command, opts) => tools.execute(command, opts), deps.toolOutput);
-
+  const signOff = inTurnSignOff(deps.authorizeCommand);
   function controlOp<R>(
     run: (control: ControlService, claims: CapabilityClaims) => Promise<R>,
   ): Promise<R | ControlUnavailable> {
@@ -667,7 +673,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
     return run(deps.surface);
   }
 
-  const selectCredentials = async (handles: readonly string[]) => {
+  const pickCredentials = async (handles: readonly string[]) => {
     const available = new Map(
       (
         (handles.length ? await deps.resolveCommandCredentials?.(handles) : undefined) ??
@@ -682,7 +688,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
     });
   };
 
-  const stageCredentials = async (
+  const materializeCredentials = async (
     requested: readonly CommandCredential[],
     handle: SandboxHandle,
     use: "command" | "background",
@@ -745,6 +751,11 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
     };
   };
 
+  const selectCredentials = (handles: readonly string[]) =>
+    tracePhase("exec.credentials", () => pickCredentials(handles));
+  const stageCredentials = (...args: Parameters<typeof materializeCredentials>) =>
+    tracePhase("exec.credentials", () => materializeCredentials(...args));
+
   return {
     ...(deps.admin ? { admin: deps.admin } : {}),
     ...(deps.selfApi ? { selfApi: deps.selfApi } : {}),
@@ -764,7 +775,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
       ? {
           async sandboxResources(
             action: "list" | "create" | "default" | "retire",
-            input?: { backend?: string; name?: string; sandboxId?: string | null; memoryGb?: number },
+            input?: { backend?: string; name?: string; sandboxId?: string | null; memoryGb?: number; image?: string },
           ): Promise<unknown> {
             const resources = deps.sandboxResources!;
             if (action === "list") {
@@ -791,6 +802,8 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
             if (action === "default") {
               if (input?.sandboxId === undefined) throw new Error("default requires sandbox_id or null");
               if (input.sandboxId !== null) await accessSandbox(input.sandboxId);
+              if (deps.botActor)
+                throw new Error("a Slack bot's turn cannot change the default computer; pass sandbox_id instead");
               await resources.setDefault(deps.createdBy, writableScopeId, input.sandboxId);
               deps.invalidateProvision?.();
               return { defaultSandboxId: input.sandboxId };
@@ -803,7 +816,9 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
               input.name,
               undefined,
               undefined,
-              input.memoryGb,
+              { memoryGb: input.memoryGb, image: input.image },
+              undefined,
+              !deps.botActor,
             );
             await deps.provisionResource(record.id);
             return record;
@@ -831,17 +846,16 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
         const access = await accessSandbox(sandboxId);
         return probe(await resources.status(deps.createdBy, sandboxId), () => deps.provisionResource!(access));
       }
-      await deps.assertDefaultSandboxUsable?.();
+      const fallback = (await deps.defaultComputer?.())?.id;
       if (!deps.sandbox.computerStatus) {
         throw new CapabilityUnsupportedError(deps.sandbox.profile.backend, "reporting computer status");
       }
-      return probe(await deps.sandbox.computerStatus(writableScopeId), deps.provision);
+      return probe(await deps.sandbox.computerStatus(writableScopeId, fallback), deps.provision);
     },
     async restartComputer(requested?: string, memoryGb?: number): Promise<void> {
-      const sandboxId =
-        requested ??
-        deps.boundSandboxId ??
-        (memoryGb === undefined ? undefined : (await deps.sandboxResources?.resolve(writableScopeId))?.id);
+      const named = requested ?? deps.boundSandboxId;
+      const fallback = named === undefined ? (await deps.defaultComputer?.())?.id : undefined;
+      const sandboxId = named ?? (memoryGb === undefined ? undefined : fallback);
       if (sandboxId !== undefined) {
         const resources = deps.sandboxResources;
         if (!resources) throw new Error("sandbox inventory unavailable");
@@ -849,11 +863,10 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
         return resources.restart(deps.createdBy, sandboxId, memoryGb);
       }
       if (memoryGb !== undefined) throw new Error("a memory size needs a computer from sandbox list");
-      await deps.assertDefaultSandboxUsable?.();
       if (!deps.sandbox.restartComputer) {
         throw new CapabilityUnsupportedError(deps.sandbox.profile.backend, "restarting the computer");
       }
-      await deps.sandbox.restartComputer(writableScopeId);
+      await deps.sandbox.restartComputer(writableScopeId, undefined, fallback);
     },
     async execute(
       command: string,
@@ -877,24 +890,30 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
       }
       const scratchReroute = Boolean(scratchOnly) && !scratch;
       const executionPolicy = deps.commandPolicy;
-      let handle;
-      let script = command;
-      if (execOpts?.sandboxId !== undefined && !scratchOnly) {
-        if (!deps.sandboxResources || !deps.provisionResource) throw new Error("sandbox inventory unavailable");
-        const access = await accessSandbox(execOpts.sandboxId);
-        handle = await deps.provisionResource(access, (current) => {
-          if (current.crossScope && requestedCredentials.length)
-            throw new Error("command credentials cannot be copied to another scope's computer");
-          authorizeExecution(command, current, executionPolicy());
-        });
-      } else {
-        const gated = authorizeExecution(command, undefined, executionPolicy());
-        if (scratch || scratchOnly) handle = await provisionAuthorized(command, gated, () => deps.provisionScratch!());
-        else {
-          handle = await provisionAuthorized(command, gated, () => deps.provision());
-          script = inWorkdir(handle, command);
-        }
-      }
+      const { handle, script } = await tracePhase(
+        "exec.acquire",
+        async () => {
+          if (execOpts?.sandboxId !== undefined && !scratchOnly) {
+            if (!deps.sandboxResources || !deps.provisionResource) throw new Error("sandbox inventory unavailable");
+            const access = await accessSandbox(execOpts.sandboxId);
+            const named = await deps.provisionResource(access, (current) => {
+              if (current.crossScope && requestedCredentials.length)
+                throw new Error("command credentials cannot be copied to another scope's computer");
+              authorizeExecution(command, current, executionPolicy());
+            });
+            return { handle: named, script: command };
+          }
+          const gated = authorizeExecution(command, undefined, executionPolicy());
+          if (scratch || scratchOnly)
+            return {
+              handle: await provisionAuthorized(command, gated, () => deps.provisionScratch!()),
+              script: command,
+            };
+          const scoped = await provisionAuthorized(command, gated, () => deps.provision());
+          return { handle: scoped, script: inWorkdir(scoped, command) };
+        },
+        { attributes: ({ handle }) => execAttributes(handle, false) },
+      );
       const resolvedMs = execOpts?.timeoutSeconds != null ? execOpts.timeoutSeconds * 1000 : deps.execTimeoutMs;
       const timeoutMs =
         resolvedMs != null && deps.execTimeoutCeilingMs != null
@@ -923,8 +942,26 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
           const secretEnv = executionSecretEnv(commandHandle.env, secretValues);
           const mask = createExactSecretValueMasker(Object.values(secretEnv));
           try {
-            const result = await deps.sandbox.run(commandHandle, script, opts);
-            return { ...result, stdout: mask(result.stdout), stderr: mask(result.stderr) };
+            const result = await tracePhase("exec.run", () => deps.sandbox.run(commandHandle, script, opts), {
+              attributes: (ran) => ({
+                ...execAttributes(handle, false),
+                "qm.exec.exit_code": ran.code,
+                "qm.exec.timed_out": ran.timedOut,
+                "qm.exec.stdout_bytes": Buffer.byteLength(ran.stdout),
+                "qm.exec.stderr_bytes": Buffer.byteLength(ran.stderr),
+              }),
+            });
+            const rawBytes = result.stdout.length + result.stderr.length;
+            const maskStart = performance.now();
+            const stdout = mask(result.stdout);
+            const stderr = mask(result.stderr);
+            const maskMs = performance.now() - maskStart;
+            if (rawBytes > 1_000_000 || maskMs > 50) {
+              console.warn(
+                `[execute] slow or large output bytes=${rawBytes} maskMs=${Math.round(maskMs)} sandbox=${commandHandle.id} backend=${commandHandle.backend ?? "unknown"}`,
+              );
+            }
+            return { ...result, stdout, stderr };
           } catch (error) {
             const message = errMessage(error);
             const masked = mask(message);
@@ -933,7 +970,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
           }
         },
         async () => {
-          credentialNote = await fileExecution?.finish();
+          credentialNote = fileExecution && (await tracePhase("exec.credentials", () => fileExecution.finish()));
         },
       ).catch((error: unknown) => {
         if (credentialNote) console.warn(`${credentialNote} The command itself failed.`);
@@ -1069,8 +1106,8 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
         const shouldInheritForRename = input.renameFrom !== undefined && input.dir !== undefined;
         const priorName =
           input.renameFrom === undefined || shouldInheritForRename ? (input.renameFrom ?? input.name) : undefined;
-        const prior = priorName ? await deps.deploy.getDeployment(priorName) : null;
-        effectiveEntrypoint = deploymentEntrypoint(prior);
+        const prior = priorName ? await deps.deploy.getApp(priorName) : null;
+        effectiveEntrypoint = appEntrypoint(prior);
         if (!effectiveEntrypoint && input.renameFrom === undefined) {
           throw new Error('publish requires an entrypoint, e.g. "node server.js"');
         }
@@ -1110,7 +1147,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
         ...(input.embedAncestors !== undefined ? { embedAncestors: input.embedAncestors } : {}),
       });
       const ref = d.name ?? d.id;
-      const grantees = await deps.deploy.deploymentGrantees(d.id);
+      const grantees = await deps.deploy.appGrantees(d.id);
       const audience = audienceFromGrantees(
         grantees.map((g) => g.scope),
         d.createdInScope,
@@ -1134,11 +1171,9 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
       };
     },
 
-    async setDeploymentPublic(id: string, isPublic: boolean) {
-      const d = await deps.deploy.setDeploymentPublic(id, isPublic, {
-        createdBy: deps.createdBy,
-        botActor: deps.botActor,
-      });
+    async setAppPublic(id: string, isPublic: boolean) {
+      const actor = { createdBy: deps.createdBy, botActor: deps.botActor, signOff };
+      const d = await deps.deploy.setAppPublic(id, isPublic, actor);
       return { id: d.id, ...(d.name ? { name: d.name } : {}), public: d.public === true };
     },
 
@@ -1179,7 +1214,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
         facts,
         turnAuthority(deps.createdBy, deps.memoryAccess),
         {
-          ...deps.memoryCaptureMetadata?.(),
+          ...(deps.sessionId ? { sessionId: deps.sessionId } : {}),
           mode: "explicit",
           ...(deps.audienceScopeId ? { audienceScopeId: deps.audienceScopeId } : {}),
           conversationScopeId: writableScopeId,
@@ -1192,17 +1227,24 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
       const write = deps.memoryAccess?.write;
       if (!memory?.edit || !write) return null;
       await memory.edit(write, edits, turnAuthority(deps.createdBy, deps.memoryAccess), {
-        ...deps.memoryCaptureMetadata?.(),
+        ...(deps.sessionId ? { sessionId: deps.sessionId } : {}),
         conversationScopeId: writableScopeId,
       });
       return true;
     },
 
-    async memoryDelete(ids: string[]): Promise<true | null> {
+    async memoryDelete(ids: string[], callId: string) {
       const write = deps.memoryAccess?.write;
       if (!memory?.delete || !write) return null;
-      await memory.delete(write, ids, turnAuthority(deps.createdBy, deps.memoryAccess));
-      return true;
+      const approve = (refs: string[]) => signOffForget(refs, signOff);
+      return forgetFacts(
+        memory,
+        write,
+        ids,
+        turnAuthority(deps.createdBy, deps.memoryAccess, deps.personAuthority),
+        { ...(deps.audienceScopeId ? { audienceScopeId: deps.audienceScopeId } : {}), approve },
+        deps.sessionId && `${deps.sessionId}:${callId}`,
+      );
     },
 
     ...(deps.humanTurn ? { humanTurn: true } : {}),
@@ -1220,17 +1262,39 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
 
     async callMcpTool(name: string, args: Record<string, unknown>, approval?: string): Promise<string> {
       if (!deps.mcp) throw new Error("no MCP connectors are configured");
-      return deps.mcp.call(name, args, deps.createdBy, approval, deps.audienceScopeId, deps.actAsActor);
+      return deps.mcp.call(name, args, deps.createdBy, approval, deps.audienceScopeId, {
+        actAsActor: deps.actAsActor,
+        botActor: deps.botActor,
+      });
+    },
+
+    async lookupBrain(brain: string, tool: string, args: Record<string, unknown>): Promise<string> {
+      if (!memory?.lookup || !deps.memoryScopeId || !deps.memoryAccess?.read.includes(deps.memoryScopeId))
+        throw brainRefused("No brain is connected to this conversation.");
+      return lookupText(
+        await memory.lookup(
+          deps.memoryScopeId,
+          providerRef(brain, tool),
+          args,
+          turnAuthority(deps.createdBy, deps.memoryAccess, deps.personAuthority),
+          deps.audienceScopeId ? { audienceScopeId: deps.audienceScopeId } : {},
+        ),
+      );
     },
 
     async mcpToolNeedsApproval(name: string, args: Record<string, unknown>): Promise<boolean> {
       if (!deps.mcp) throw new Error("no MCP connectors are configured");
-      return deps.mcp.needsApproval(name, args, deps.createdBy, deps.audienceScopeId, deps.actAsActor);
+      return deps.mcp.needsApproval(name, args, deps.createdBy, deps.audienceScopeId, {
+        actAsActor: deps.actAsActor,
+        botActor: deps.botActor,
+      });
     },
 
-    async awaitClientResult(callId, timeoutMs, signal, toolName) {
-      if (toolName === "desktop" && !deps.desktopClientId)
-        return { content: "Computer access unavailable; continue from QM desktop.", isError: true };
+    async awaitClientResult(callId, timeoutMs, signal, toolName, args) {
+      if (toolName === "desktop")
+        return deps.desktopCall
+          ? deps.desktopCall(args, timeoutMs, signal)
+          : { content: DESKTOP_UNAVAILABLE_TEXT, isError: true };
       if (!deps.signals || runId === undefined) throw new Error("client tools need a queued run");
       return waitForClientResult(deps.signals, runId, callId, { timeoutMs, ...(signal ? { signal } : {}) });
     },
@@ -1246,24 +1310,32 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
       if (scratchOnly && !deps.provisionJobComputer)
         throw new Error(`background jobs here cannot use ${scratchOnly}; run the command in the foreground`);
       const policy = deps.commandPolicy;
-      let handle: SandboxHandle;
-      let script = command;
-      if (scratchOnly) {
-        const gated = authorizeExecution(command, undefined, policy());
-        handle = await provisionAuthorized(command, gated, () => deps.provisionJobComputer!());
-      } else if (opts?.sandboxId !== undefined) {
-        if (!deps.sandboxResources || !deps.provisionResource) throw new Error("sandbox inventory unavailable");
-        const access = await accessSandbox(opts.sandboxId);
-        handle = await deps.provisionResource(access, (current) => {
-          if (current.crossScope && requestedCredentials.length)
-            throw new Error("command credentials cannot be copied to another scope's computer");
-          authorizeExecution(command, current, policy());
-        });
-      } else {
-        const gated = authorizeExecution(command, undefined, policy());
-        handle = await provisionAuthorized(command, gated, () => deps.provision());
-        script = inWorkdir(handle, command);
-      }
+      const { handle, script } = await tracePhase(
+        "exec.acquire",
+        async () => {
+          if (scratchOnly) {
+            const gated = authorizeExecution(command, undefined, policy());
+            return {
+              handle: await provisionAuthorized(command, gated, () => deps.provisionJobComputer!()),
+              script: command,
+            };
+          }
+          if (opts?.sandboxId !== undefined) {
+            if (!deps.sandboxResources || !deps.provisionResource) throw new Error("sandbox inventory unavailable");
+            const access = await accessSandbox(opts.sandboxId);
+            const named = await deps.provisionResource(access, (current) => {
+              if (current.crossScope && requestedCredentials.length)
+                throw new Error("command credentials cannot be copied to another scope's computer");
+              authorizeExecution(command, current, policy());
+            });
+            return { handle: named, script: command };
+          }
+          const gated = authorizeExecution(command, undefined, policy());
+          const scoped = await provisionAuthorized(command, gated, () => deps.provision());
+          return { handle: scoped, script: inWorkdir(scoped, command) };
+        },
+        { attributes: ({ handle }) => execAttributes(handle, true) },
+      );
       const staged = requested.length ? await stageCredentials(requested, handle, "background") : undefined;
       const release = async () => {
         await staged?.fileExecution?.finish();
@@ -1281,12 +1353,17 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
       } catch (error) {
         return withCleanup(() => Promise.reject(error), release);
       }
-      const started = await deps.backgroundBroker!.start(
-        handle,
-        script,
-        opts.purpose,
-        opts?.ttlSeconds ? opts.ttlSeconds * 1000 : undefined,
-        credentials,
+      const started = await tracePhase(
+        "exec.start",
+        () =>
+          deps.backgroundBroker!.start(
+            handle,
+            script,
+            opts.purpose,
+            opts?.ttlSeconds ? opts.ttlSeconds * 1000 : undefined,
+            credentials,
+          ),
+        { attributes: () => execAttributes(handle, true) },
       );
       return scratchOnly ? { ...started, jobComputer: true } : started;
     },
@@ -1333,30 +1410,26 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
       return deps.monitorBroker!.unwatch(monitorId);
     },
 
-    cronCreate(req) {
-      return controlOp((c, cl) => c.createCron(req, cl, trialOn(this)));
-    },
-    cronList: () => controlOp((c, cl) => c.listCrons(cl)),
+    cronCreate: (req) => controlOp((c, cl) => c.createCron(req, cl)),
+    cronList: () => controlOp((c, cl) => c.listCrons(cl, deps.tenant)),
     cronGet: (id) => controlOp((c, cl) => c.getCron(id, cl)),
     cronRuns: (id, req) => controlOp((c, cl) => c.getCronRuns(id, req ?? {}, cl)),
-    cronPatch(id, req) {
-      return controlOp((c, cl) => c.patchCron(id, req, cl, trialOn(this)));
-    },
+    cronPatch: (id, req) => controlOp((c, cl) => c.patchCron(id, req, cl)),
     cronNote: (id, note) => controlOp((c, cl) => c.noteCron(id, note, cl)),
     cronDelete: (id) => controlOp((c, cl) => c.deleteCron(id, cl)),
     cronSetEnabled: (id, enabled) => controlOp((c, cl) => c.setCronEnabled(id, enabled, cl)),
     cronRun: (id) => controlOp((c, cl) => c.runCron(id, cl)),
     cronRetarget: (id, destinationKey) => controlOp((c, cl) => c.retargetCron(id, destinationKey, cl)),
-    webhookCreate: (req) => controlOp((c, cl) => c.createWebhook(req, cl, deps.webhookPublicUrl)),
+    webhookCreate: (req) => controlOp((c, cl) => c.createWebhook(req, cl, deps.webhookPublicUrl, signOff)),
     webhookList: () => controlOp((c, cl) => c.listWebhooks(cl)),
     webhookDisable: (id) => controlOp((c, cl) => c.disableWebhook(id, cl)),
-    webhookUpdate: (id, action) => controlOp((c, cl) => c.updateWebhook(id, { action }, cl)),
+    webhookUpdate: (id, patch) => controlOp((c, cl) => c.updateWebhook(id, patch, cl)),
     soulRead() {
       if (!deps.control || !deps.controlClaims) return CONTROL_UNAVAILABLE;
       return deps.control.readSoul(deps.controlClaims);
     },
     soulWrite: (content, expectedVersion) => controlOp(async (c, cl) => c.writeSoul(content, cl, expectedVersion)),
-    shareArtifact: (req) => controlOp((c, cl) => c.shareArtifact(req, cl)),
+    shareArtifact: (req) => controlOp((c, cl) => c.shareArtifact(req, cl, signOff)),
 
     post: (text, opts, files, sandboxId) => surfaceOp((s) => s.post(text, opts, files, sandboxId)),
     reach: (text, target, files, sandboxId) => surfaceOp((s) => s.reach(text, target, files, sandboxId)),
@@ -1403,6 +1476,11 @@ function audienceFromGrantees(
       : {}),
   };
 }
+
+const execAttributes = (handle: SandboxHandle, background: boolean) => ({
+  "qm.exec.provider": handle.backend,
+  "qm.exec.background": background,
+});
 
 const COMMAND_PATH_PROBE_TIMEOUT_MS = 10_000;
 

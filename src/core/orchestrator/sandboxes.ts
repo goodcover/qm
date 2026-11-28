@@ -10,8 +10,10 @@ import {
   assertBotMayUseComputer,
   botMayUseComputers,
   createTurnSandboxAccess,
+  defaultComputer,
   preferredBackend,
   type SandboxAccessPlan,
+  type SandboxResource,
 } from "../../sandbox/sandbox-resources.ts";
 import { ensureChildSandbox, prepareChildWorkdir } from "../../sessions/child-isolation.ts";
 import { reconcileProcesses } from "../../processes/reconcile.ts";
@@ -19,7 +21,6 @@ import { leaseLapsed } from "../../runs/run-store.ts";
 import { finishProcessCredentials } from "../../credentials/execute-files.ts";
 import type { SkillResolution } from "../../skills/skill-store.ts";
 import { createTurnSkills } from "../../skills/turn-skills.ts";
-import { clearStaleTurnFiles } from "../attachments.ts";
 import { errMessage, swallow, swallowAs } from "../../util/errors.ts";
 import { sleep } from "../../util/async.ts";
 import { tracePhase } from "../../../plugins/chassis/src/error-reporting.ts";
@@ -55,8 +56,7 @@ export interface TurnSandboxContext {
   memoryScopeId: ScopeId;
   transferId: string;
   swarmSandboxId: string | undefined;
-  turnSessionDir: string;
-  turnFilesDir: string;
+  turnSessionKey: string;
   connectorEnv: Record<string, string>;
   egressTokenForTurn: string | undefined;
   egressTokenForPolicy: (policy: Resolution["egress"]) => Promise<string | undefined>;
@@ -86,6 +86,7 @@ interface TurnPool {
   isolation: ChildIsolation | undefined;
   boundSandboxId: string | undefined;
   assertDefaultUsable: (sandboxId?: string) => Promise<void>;
+  turnDefault: () => Promise<SandboxResource | undefined>;
   turnAccess: ProvisionOptions;
   scratchKey: () => string;
   holdResource: (handle: SandboxHandle) => Promise<void>;
@@ -97,8 +98,8 @@ interface TurnPool {
 }
 
 async function releasePool(t: TurnPool): Promise<void> {
-  const { tenant, deps, input, session, scopeId, turnFilesDir } = t.ctx;
-  const { pool, writableScopeId, scopedUsed, audit } = t;
+  const { tenant, deps, input, session, scopeId } = t.ctx;
+  const { pool, scopedUsed, audit } = t;
   const releaseHold = async (handle: SandboxHandle): Promise<boolean> => {
     const runs = deps.runs;
     if (!handle.resourceId || !runs || !deps.sandboxResources) return false;
@@ -107,16 +108,10 @@ async function releasePool(t: TurnPool): Promise<void> {
       return run?.status === "running" && !leaseLapsed(run, Date.now());
     });
   };
-  const clearTurnFiles = (handle: SandboxHandle): Promise<void> =>
-    retried("turn file cleanup failed", () => deps.sandbox.removeDir(handle, turnFilesDir)).catch((err: unknown) =>
-      swallow("orchestrator: turn file cleanup", err),
-    );
   const releaseHandle = async (
-    { handle, scoped, unchanged }: Release,
+    { handle, unchanged }: Release,
     hasLiveJob: (handle: SandboxHandle) => Promise<boolean>,
   ): Promise<void> => {
-    if (scoped || handle.scopeId === undefined || handle.scopeId === writableScopeId || handle.scopeId === scopeId)
-      await clearTurnFiles(handle);
     const keepWarm =
       (await releaseHold(handle).catch(swallowAs("orchestrator: hold release", true))) ||
       (await hasLiveJob(handle).catch(swallowAs("orchestrator: live process check", true)));
@@ -216,6 +211,7 @@ async function openScoped(t: TurnPool, slot: Slot, eager: boolean): Promise<Sand
     isolation,
     boundSandboxId,
     assertDefaultUsable,
+    turnDefault,
     turnAccess,
     holdResource,
     notePersonUse,
@@ -223,10 +219,6 @@ async function openScoped(t: TurnPool, slot: Slot, eager: boolean): Promise<Sand
     prepareTurnFiles,
     finishProcess,
   } = t;
-  if (input.surfaceOrigin?.audience === "external") {
-    const resource = await deps.sandboxResources?.resolve(memoryScopeId);
-    if (resource && resource.ownerScopeId !== scopeId) throw new Error("External Slack requires its own sandbox.");
-  }
   if (isolation?.sandboxId)
     await ensureChildSandbox(deps.sandboxResources, {
       id: isolation.sandboxId,
@@ -234,10 +226,15 @@ async function openScoped(t: TurnPool, slot: Slot, eager: boolean): Promise<Sand
       actorId: actor.id,
       scopeId: resolution.writableScopeId,
       backendScopeId: memoryScopeId,
+      personUsed: !input.botActor,
     });
-  await assertDefaultUsable();
+  if (boundSandboxId) await assertDefaultUsable();
+  const resource = boundSandboxId ? undefined : await turnDefault();
+  if (input.surfaceOrigin?.audience === "external" && resource && resource.ownerScopeId !== scopeId)
+    throw new Error("External Slack requires its own sandbox.");
+  const sandboxId = boundSandboxId ?? resource?.id;
   const handle = await deps.sandbox.provision(resolution.writableScopeId, {
-    ...(boundSandboxId ? { sandboxId: boundSandboxId } : {}),
+    ...(sandboxId ? { sandboxId } : {}),
     ...turnAccess,
   });
   slot.handles.push(handle);
@@ -347,7 +344,7 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
     memoryScopeId,
     transferId,
     swarmSandboxId,
-    turnSessionDir,
+    turnSessionKey,
     connectorEnv,
     egressTokenForTurn,
     openResourceAccess,
@@ -361,6 +358,7 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
     : undefined;
   const assertDefaultUsable = (sandboxId = boundSandboxId): Promise<void> =>
     assertBotMayUseComputer(deps.sandboxResources, resolution.writableScopeId, sandboxId, botMayUse);
+  const turnDefault = () => defaultComputer(deps.sandboxResources, resolution.writableScopeId, botMayUse);
   const personUsed = new Map<string, Promise<void>>();
   const notePersonUse = async (handle: SandboxHandle): Promise<void> => {
     const sandboxId = handle.resourceId ?? boundSandboxId;
@@ -400,8 +398,9 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
     });
   };
   const holdResource = async (handle: SandboxHandle): Promise<void> => {
-    if (handle.resourceId && deps.runs && input.runId)
-      await deps.sandboxResources?.hold(handle.resourceId, input.runId);
+    if (!handle.resourceId) return;
+    if (deps.runs && input.runId) await deps.sandboxResources?.hold(handle.resourceId, input.runId);
+    await assertDefaultUsable(handle.resourceId);
   };
   const finishProcess = (handle: SandboxHandle, processId: string): Promise<void> =>
     finishProcessCredentials(
@@ -432,7 +431,17 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
   const provisionJobComputer = async (): Promise<SandboxHandle> => {
     const resources = deps.sandboxResources!;
     const backend = await preferredBackend(resources, memoryScopeId);
-    const resource = await resources.create(actor.id, memoryScopeId, backend, "background job", undefined, true);
+    const resource = await resources.create(
+      actor.id,
+      memoryScopeId,
+      backend,
+      "background job",
+      undefined,
+      true,
+      undefined,
+      undefined,
+      !input.botActor,
+    );
     return provisionResource(await jobComputerPlan(resource));
   };
   const provisionJobSandbox = async (id: string): Promise<SandboxHandle> => {
@@ -450,7 +459,7 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
     scopeId,
     orgScopeId: resolution.orgScopeId,
     sessionId: session.id,
-    turnSessionDir,
+    turnSessionKey,
     visibleSkillsForTurn,
     accessResource,
     provisionResource,
@@ -458,7 +467,7 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
   });
 
   const prepareTurnFiles = async (handle: SandboxHandle): Promise<void> => {
-    await Promise.all([turnSkills.pruneSkills(handle), clearStaleTurnFiles(deps.sandbox, handle, turnSessionDir)]);
+    await turnSkills.pruneSkills(handle);
   };
   const turnPool: TurnPool = {
     ctx,
@@ -469,6 +478,7 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
     isolation,
     boundSandboxId,
     assertDefaultUsable,
+    turnDefault,
     turnAccess,
     scratchKey,
     holdResource,
@@ -485,6 +495,7 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
   return {
     boundSandboxId,
     assertDefaultUsable,
+    turnDefault,
     workdir: isolation?.workdir,
     provision,
     provisionScratch,

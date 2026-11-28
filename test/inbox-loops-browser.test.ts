@@ -6,17 +6,16 @@ import { API_ALIASES } from "../src/api/browser-session.ts";
 import { createServer } from "../src/api/server.ts";
 import { CAPABILITY_TTL_MS, CONTROL_PLANE_AUD, mintCapabilityToken } from "../src/auth/capability-token.ts";
 import { scopeId } from "../src/types.ts";
-import { serverDeps } from "../src/wiring.ts";
 import { buildApp, stopAtEnd } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
-import { browserSessionCookie, browserSessionDeps } from "./support/browser-session.ts";
+import { browserImpersonationCookie, browserSessionCookie, browserSessionDeps } from "./support/browser-session.ts";
 
 const SECRET = "inbox-loops-browser-signing-secret-0123456789";
 const config = testConfig({ signingSecret: SECRET, capabilitySecret: SECRET, publicWebUrl: "https://qm.test" });
 const built = stopAtEnd(buildApp(config));
 const itemImages = new Map<string, () => Response>();
 const server = createServer(built.app, {
-  ...serverDeps(config, built),
+  ...built,
   ...browserSessionDeps,
   itemImageFetch: async (input) => {
     const fake = itemImages.get(String(input));
@@ -31,10 +30,10 @@ const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 const flag = (user: string, on: boolean) =>
   built.featureFlags.setEnabled("inbox_loops", scopeId("personal", user), on, "test");
 
-function browser(user: string, method: string, path: string, body?: unknown): Promise<Response> {
+function browser(user: string, method: string, path: string, body?: unknown, cookie = browserSessionCookie(user)) {
   return fetch(`${base}${path}`, {
     method,
-    headers: { cookie: browserSessionCookie(user), origin: "https://qm.test", "content-type": "application/json" },
+    headers: { cookie, origin: "https://qm.test", "content-type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 }
@@ -84,13 +83,58 @@ test("agents keep using loops through their capability without the person flag",
       actorId: "hal",
       scopeId: scopeId("personal", "hal"),
       aud: CONTROL_PLANE_AUD,
-      liveActor: true,
+      internalAudience: true,
+      personAuthority: true,
       exp: Date.now() + CAPABILITY_TTL_MS,
     },
     SECRET,
   );
   const response = await fetch(`${base}/v1/loops`, { headers: { "x-agent-capability": cap } });
   assert.equal(response.status, 200, await response.clone().text());
+});
+
+test("loop grants and decisions refuse an impersonating admin and a token with no run to carry a card", async () => {
+  await flag("fay", true);
+  const loopId = await firstInboxLoop("fay");
+  const impersonating = `${browserSessionCookie("admin-alice")}; ${browserImpersonationCookie("admin-alice", "fay")}`;
+  for (const [path, body] of [
+    ["grants", { shipAction: "send" }],
+    ["outputs/o1/decide", { decision: "ship" }],
+    ["autopilot", { enabled: true }],
+    ["items/x1/action", { kind: "prioritize", args: { priority: "urgent" } }],
+    ["items/x1/followup", { message: "Draft it." }],
+  ] as const) {
+    const refused = await browser("fay", "POST", `/api/loops/${loopId}/${path}`, body, impersonating);
+    assert.deepEqual(
+      [refused.status, await refused.json()],
+      [403, { error: "forbidden", message: "Unavailable while impersonating." }],
+      path,
+    );
+  }
+  const unbound = await mintCapabilityToken(
+    {
+      actorId: "fay",
+      scopeId: scopeId("personal", "fay"),
+      aud: CONTROL_PLANE_AUD,
+      internalAudience: true,
+      personAuthority: true,
+      runId: "run-not-stored",
+      runLeaseToken: "lease",
+      runAttempt: 1,
+      threadRef: "dm:fay",
+      exp: Date.now() + CAPABILITY_TTL_MS,
+    },
+    SECRET,
+  );
+  const asUnbound = (path: string, body: unknown) =>
+    fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "x-agent-capability": unbound, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const grant = await asUnbound(`/v1/loops/${loopId}/grants`, { shipAction: "send" });
+  assert.deepEqual([grant.status, ((await grant.json()) as { error: string }).error], [403, "approval_unavailable"]);
+  assert.deepEqual(await built.loops.grants.byLoop(loopId), []);
 });
 
 test("an inbox item image is served only as a sandboxed, non-sniffable image", async () => {

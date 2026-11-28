@@ -8,13 +8,20 @@ import {
   type GrantMode,
 } from "../../credentials/keychain.ts";
 import { parseScopeId } from "../../types.ts";
+import { actionApproved } from "../action-approval.ts";
 import { samePerson } from "../../directory/person.ts";
 import { approvalCardDestination } from "../../credentials/keychain-approval.ts";
 import { sendJson } from "../http.ts";
 import { normalizeInboundExpiresAt } from "../expiry.ts";
 import type { ApiCtx, Route } from "./route.ts";
-import type { CapabilityClaims } from "../../auth/capability-token.ts";
-import { audit, personalCapability, resolveCapabilityDestination } from "./shared.ts";
+import { botWorkInPersonsName, type CapabilityClaims } from "../../auth/capability-token.ts";
+import {
+  audit,
+  BOT_WORK_PERSON_CREDENTIAL,
+  requirePersonAuthority,
+  personalCapability,
+  resolveCapabilityDestination,
+} from "./shared.ts";
 import { swallowAs } from "../../util/errors.ts";
 import { cronIdOf } from "../../sessions/session-store.ts";
 import { connectorHostLabel } from "../../connectors/oauth.ts";
@@ -29,7 +36,7 @@ async function resolveScopeNames(
   if (!wanted.length) return {};
   const names: Record<string, string> = {};
   const sessionScopes =
-    (await Promise.resolve(deps.sessions?.distinctScopes()).catch(swallowAs("keychain scope names: sessions", null))) ??
+    (await Promise.resolve(deps.sessions.distinctScopes()).catch(swallowAs("keychain scope names: sessions", null))) ??
     [];
   const byScope = new Map(sessionScopes.filter((s) => s.channelName).map((s) => [s.scopeId, s.channelName!]));
   let channelsById: Map<string, string> | null = null;
@@ -92,7 +99,8 @@ const keychainRoute =
     }
   };
 
-const saveCredential = keychainRoute(async ({ res, deps, tenant, body }, kc, { actorId, scopeId }) => {
+const saveCredential = keychainRoute(async (ctx, kc, { actorId, scopeId, botActor }) => {
+  const { res, deps, tenant, body } = ctx;
   const b = body as {
     service?: unknown;
     secret?: unknown;
@@ -152,7 +160,7 @@ const saveCredential = keychainRoute(async ({ res, deps, tenant, body }, kc, { a
       message: "service plus secret, files[], or fields[] required",
     });
   }
-  const meta = await kc.save({
+  const input = {
     ownerId: actorId,
     service: b.service,
     ...(typeof b.secret === "string" ? { secret: b.secret } : {}),
@@ -164,7 +172,17 @@ const saveCredential = keychainRoute(async ({ res, deps, tenant, body }, kc, { a
     ...(typeof b.accountLabel === "string" ? { accountLabel: b.accountLabel } : {}),
     origin: typeof b.origin === "string" ? b.origin : `agent-session:${scopeId}`,
     ...(expiresAt.value !== undefined ? { expiresAt: expiresAt.value } : {}),
-  });
+  };
+  let meta = await kc.create(input);
+  if (!meta) {
+    if (botActor === true)
+      return sendJson(res, 403, {
+        error: "forbidden",
+        message:
+          "work a bot started can't replace a saved login; its owner can sign in again from their own conversation",
+      });
+    meta = await kc.save(input);
+  }
   audit(
     { deps, tenant },
     {
@@ -175,6 +193,24 @@ const saveCredential = keychainRoute(async ({ res, deps, tenant, body }, kc, { a
     },
   );
   return sendJson(res, 200, { credential: meta });
+});
+
+const claimWriter = keychainRoute(async ({ res, body, params }, kc, { actorId }) => {
+  const b = body as { holder?: unknown; until?: unknown };
+  const until = normalizeInboundExpiresAt(b.until, "until");
+  if (typeof b.holder !== "string" || !b.holder.trim() || !until.ok || until.value === undefined)
+    return sendJson(res, 400, { error: "bad_request", message: "expected { holder, until }" });
+  const claimed = await kc.claimWriter(actorId, params.id!, { holder: b.holder.trim(), until: until.value });
+  if (claimed === null) return sendJson(res, 404, { error: "not_found" });
+  return claimed ? sendJson(res, 200, { ok: true }) : sendJson(res, 409, { error: "writer_held" });
+});
+
+const releaseWriter = keychainRoute(async ({ res, url, params }, kc, { actorId }) => {
+  const holder = url.searchParams.get("holder")?.trim();
+  if (!holder) return sendJson(res, 400, { error: "bad_request", message: "holder required" });
+  const released = await kc.releaseWriter(actorId, params.id!, holder);
+  if (released === null) return sendJson(res, 404, { error: "not_found" });
+  return released ? sendJson(res, 200, { ok: true }) : sendJson(res, 409, { error: "writer_held" });
 });
 
 const listCredentials = keychainRoute(async ({ res }, kc, { actorId }) => {
@@ -193,11 +229,13 @@ const keychainOverview = keychainRoute(async ({ res, app, deps }, kc, { actorId 
   return sendJson(res, 200, { credentials, connectorCredentials, grants, asks, scopeNames });
 }, true);
 
-const deleteCredential = keychainRoute(async ({ res, deps, tenant, params }, kc, { actorId, scopeId }) => {
+const deleteCredential = keychainRoute(async (ctx, kc, { actorId, scopeId }) => {
+  const { res, params } = ctx;
+  if (!requirePersonAuthority(ctx)) return;
   const id = params.id!;
+  if (!(await actionApproved(ctx, { summary: `Delete saved credential ${id}` }))) return;
   const ok = await kc.remove(actorId, id);
-  if (ok)
-    audit({ deps, tenant }, { principalId: actorId, action: "keychain.delete", resource: id, scopeLabel: scopeId });
+  if (ok) audit(ctx, { principalId: actorId, action: "keychain.delete", resource: id, scopeLabel: scopeId });
   return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: "not_found" });
 }, true);
 
@@ -208,11 +246,12 @@ const listGrants = keychainRoute(async ({ res }, kc, { actorId, scopeId }) => {
   return sendJson(res, 200, { grants: [...byId.values()] });
 });
 
-const revokeGrant = keychainRoute(async ({ res, deps, tenant, params }, kc, { actorId, scopeId }) => {
+const revokeGrant = keychainRoute(async (ctx, kc, { actorId, scopeId }) => {
+  const { res, params } = ctx;
+  if (!requirePersonAuthority(ctx)) return;
   const id = params.id!;
   const ok = await kc.revokeGrant(actorId, id);
-  if (ok)
-    audit({ deps, tenant }, { principalId: actorId, action: "keychain.revoke", resource: id, scopeLabel: scopeId });
+  if (ok) audit(ctx, { principalId: actorId, action: "keychain.revoke", resource: id, scopeLabel: scopeId });
   return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: "not_found" });
 }, true);
 
@@ -309,6 +348,8 @@ const createAsk = keychainRoute(async (ctx, kc, capability) => {
   if (scope.kind !== "channel" && scope.kind !== "personal" && scope.kind !== "group") {
     return sendJson(res, 403, { error: "forbidden", message: "asks require a personal or shared conversation" });
   }
+  if (await botWorkInPersonsName(ctx.deps.admin.users, capability))
+    return sendJson(res, 403, { error: "forbidden", message: BOT_WORK_PERSON_CREDENTIAL });
   let credentialId = typeof b.credential === "string" ? b.credential : undefined;
   if (credentialId === undefined) {
     const target = await resolveAskTarget(ctx, kc, capability.scopeId, b.owner as string, b.service as string);
@@ -335,19 +376,20 @@ const createAsk = keychainRoute(async (ctx, kc, capability) => {
   const dest = resolveCapabilityDestination(capability, undefined);
   const requesterDestination =
     (dest.ok && dest.destination) || (cron?.ownerScopeId === capability.scopeId ? cron.destination : undefined);
-  const originRun = capability.runId ? await deps.runs?.get(capability.runId) : null;
+  const originRun = capability.runId ? await deps.runs.get(capability.runId) : null;
   const requesterSeq = originRun && originRun.sessionId === capability.threadRef ? originRun?.turnUserSeq : null;
-  const requesterMessageTs =
-    originRun && originRun.sessionId === capability.threadRef && originRun.request.origin.kind === "human"
-      ? originRun.request.origin.messageTs
-      : undefined;
+  const runRequest = originRun && originRun.sessionId === capability.threadRef ? originRun.request : undefined;
+  const humanOrigin = runRequest?.origin.kind === "human" ? runRequest.origin : undefined;
+  const requesterMessageTs = humanOrigin?.messageTs;
+  const ownerSurfaceUser =
+    humanOrigin && samePerson(runRequest?.actor.id, cred.ownerId) ? runRequest?.surfaceOrigin?.author : undefined;
   const { ask, existing } = await kc.createAsk({
-    ...(capability.triggered ? { triggered: true } : {}),
     credentialId: cred.id,
     requesterId: actorId,
     requesterScopeId: capability.scopeId,
     ...(requesterSeq != null ? { requesterSeq } : {}),
     ...(requesterMessageTs ? { requesterMessageTs } : {}),
+    ...(ownerSurfaceUser ? { ownerSurfaceUser } : {}),
     ...(requesterDestination ? { requesterDestination } : {}),
     ...(capability.threadRef ? { requesterThreadRef: capability.threadRef } : {}),
     purpose: b.purpose,
@@ -365,7 +407,7 @@ const createAsk = keychainRoute(async (ctx, kc, capability) => {
   });
   const cardDestination = approvalCardDestination(ask);
   if (cardDestination)
-    await deps.deliveries?.enqueue({
+    await deps.deliveries.enqueue({
       destination: cardDestination,
       text: notice,
       idempotencyKey: `ask:${ask.id}:notice`,
@@ -412,6 +454,20 @@ async function handleApproval(ctx: ApiCtx): Promise<void> {
 
 export const keychainRoutes: ReadonlyArray<Route<ApiCtx>> = [
   { method: "POST", path: "/v1/keychain/credentials", actor: "system", auth: "either", handle: saveCredential },
+  {
+    method: "POST",
+    path: "/v1/keychain/credentials/:id/writer",
+    actor: "system",
+    auth: "either",
+    handle: claimWriter,
+  },
+  {
+    method: "DELETE",
+    path: "/v1/keychain/credentials/:id/writer",
+    actor: "system",
+    auth: "either",
+    handle: releaseWriter,
+  },
   { method: "GET", path: "/v1/keychain/credentials", auth: "either", handle: listCredentials },
   {
     method: "GET",
@@ -424,7 +480,7 @@ export const keychainRoutes: ReadonlyArray<Route<ApiCtx>> = [
   {
     method: "DELETE",
     path: "/v1/keychain/credentials/:id",
-    browser: true,
+    browser: "self",
     actor: "person",
     auth: "either",
     handle: deleteCredential,
@@ -433,7 +489,7 @@ export const keychainRoutes: ReadonlyArray<Route<ApiCtx>> = [
   {
     method: "POST",
     path: "/v1/keychain/grants/:id/revoke",
-    browser: true,
+    browser: "self",
     actor: "person",
     auth: "either",
     handle: revokeGrant,

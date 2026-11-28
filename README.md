@@ -44,7 +44,7 @@ runs models from many providers, so a deployment isn't tied to any single vendor
 
 Tell your coding agent of choice `Let's deploy https://github.com/yc-software/qm`. From here, it should follow the deployment guide in this repo.
 
-An easy way to run QM yourself is with [DigitalOcean](https://marketplace.digitalocean.com/apps/yc-qm), [E2B](https://e2b.dev/docs/agents/qm), or [Render](https://render.com/docs/deploy-yc-qm).
+An easy way to run QM yourself is with [DigitalOcean](https://marketplace.digitalocean.com/apps/yc-qm), [E2B](https://e2b.dev/docs/agents/qm), [Render](https://render.com/docs/deploy-yc-qm), or [Superserve](https://docs.superserve.ai/integrations/agent-platforms/qm).
 
 If you'd rather a fully hosted option, you can try [Agent 37](https://www.agent37.com/qm).
 
@@ -160,9 +160,11 @@ Create an organization-owned deployment repository that depends on `@yc-software
 
 ```bash
 npm exec --yes --package=@yc-software/qm@latest -- \
-  qm init . --org <slug> --target <fly-or-aws>
+  qm init . --org <slug> --target <aws|render|fly>
 npm install
 ```
+
+Render also needs `--repo` and `--branch`; see [`docs/getting-started.md`](./docs/getting-started.md).
 
 Initialization materializes a deployment skill for an agent and walks through
 infrastructure, web sign-in, connector credentials, optional Slack access, deployment,

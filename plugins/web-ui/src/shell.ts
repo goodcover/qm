@@ -10,9 +10,11 @@ import {
   Box,
   Brain,
   CalendarDays,
+  ChevronDown,
   Clock,
   Files,
   Folder,
+  Ghost,
   Inbox as InboxGlyph,
   KeyRound,
   LayoutGrid,
@@ -45,7 +47,7 @@ import {
 } from "./core-bridge";
 import { seedRuntimeConfig } from "./runtime-config-store";
 import { errMessage, swallow, swallowAs } from "../../chassis/src/errors";
-import { brandMark, brandName } from "./ui";
+import { brandMark, brandName, closeFormMenus, toggleFormMenu } from "./ui";
 import { desktopHistoryNav } from "./desktop-history";
 import { beginNavigation, cancelNavigation, endNavigation, navigationInFlight } from "./url-history";
 import { icon } from "./icons";
@@ -54,6 +56,7 @@ import { markConnectorConnected } from "./chat";
 import { clearSkillsCache, resyncModelSelection } from "./composer";
 import { allConversations, ensureDeliveryStream, mainConversation, onExitCanvas } from "./conversations";
 import { reloadIntoServedRelease } from "./stale-release";
+import { notificationPrompt, onNotificationStateChange, startNotifications } from "./notifications";
 import { clearAllDrafts, newChatDraftKey, saveDraft, storedDraft } from "./drafts";
 import { deepLinkPath, isPlainLeftClick, parseDeepLink, sessionLinkTarget, UI_BASE } from "./deep-link";
 import {
@@ -87,20 +90,31 @@ import {
   sessionSelectionBar,
   revealSessionSurface,
   startNewChat,
+  startTemporaryChat,
   openNewChat,
+  openConversationIds,
 } from "./sessions";
 import { openCronById, renderCronsPage, resetActiveCron, routeCronsHistory } from "./crons";
 import { renderLoopsPage, resetActiveLoop } from "./loops";
 import { openWebhookById, renderWebhooksPage, resetActiveWebhook, routeWebhooksHistory } from "./webhooks";
-import { loadPersonas, openPersonaById, renderPersonasPage, routePersonasHistory } from "./personas";
-import { renderFiles } from "./files";
+import {
+  chatWithPersonaId,
+  loadPersonas,
+  openPersonaById,
+  personaGlyph,
+  personasState,
+  renderPersonasPage,
+  routePersonasHistory,
+} from "./personas";
+import { onCustomEmojiLoaded, projectIconTpl } from "./project-icon";
+import { openFileById, renderFiles } from "./files";
 import { setScopedSession } from "./session-scope";
 import { openChatSearch } from "./search";
 import { openSessionAtMessage, showLinkedSession } from "./open-message";
 import { closeBrowse, openBrowse, sidebarDestinations } from "./browse";
 import { attachTooltip, hideTooltip, tip } from "./tooltip";
 import { clearConnectorNotice, noteConnectorResult, renderConnectors, resetKeychainState } from "./connectors";
-import { openDeployById, renderDeploys } from "./deploys";
+import { openAppById, renderApps } from "./apps-page";
 import { renderMemory, resetMemoryState } from "./memory";
 import { renderCalendar } from "./calendar";
 import {
@@ -116,6 +130,7 @@ import { watchAppAnnotations } from "./app-annotations";
 import { applyTheme, renderSettings, loadOpenNewChat, watchSystemTheme } from "./settings";
 import { contextsState, ensureContexts, renderContexts, resetContextsState, resolveProjectScope } from "./contexts";
 import { appState, can, canView, isView, type AuthMode, type Me, type View } from "./shell-state";
+import { welcomeThreadRef } from "./welcome-session";
 import { trapDialogFocus } from "./dialog-focus";
 import { activeSessionForDocumentTitle, updateDocumentTitle } from "./document-title";
 export { appState, can, type Me, type View } from "./shell-state";
@@ -144,6 +159,32 @@ function signOutFromMenu(): void {
   void signOut();
 }
 
+onCustomEmojiLoaded(() => {
+  renderSidebarTop();
+  for (const conversation of allConversations()) conversation.redraw();
+});
+
+function startHiddenChatFromMenu(): void {
+  closeFormMenus();
+  closeSidebarOnNarrowView();
+  hideTooltip();
+  startTemporaryChat();
+}
+
+function startPersonaChatFromMenu(personaId: string): void {
+  closeFormMenus();
+  closeSidebarOnNarrowView();
+  hideTooltip();
+  void chatWithPersonaId(personaId);
+}
+
+function startProjectChatFromMenu(scopeId: string, name: string): void {
+  closeFormMenus();
+  closeSidebarOnNarrowView();
+  hideTooltip();
+  startNewChat(scopeId, name);
+}
+
 let authMode: AuthMode = "portal";
 let shellMounted = false;
 let pendingCanvasRestore: Promise<void> | null = null;
@@ -156,6 +197,7 @@ setSigninRequiredHandler((detail) => {
 onExitCanvas(() => exitSplitIfActive());
 
 export const ADMIN_HOME_URL = `${UI_BASE}/settings/history`;
+export const adminHomeUrl = (): string => (can("admin") ? ADMIN_HOME_URL : `${UI_BASE}/settings/governance`);
 
 export function syncUrlFromState(sessionOverride?: string | null, historyMode: "push" | "replace" = "replace"): void {
   if (navigationInFlight()) return;
@@ -174,7 +216,7 @@ export function syncUrlFromState(sessionOverride?: string | null, historyMode: "
 }
 
 function openViewAt(view: View, item: string | null, historyMode: "push" | "replace"): void {
-  if (view === "deploys" && item) openDeployById(item);
+  if (view === "apps" && item) openAppById(item);
   if (view === "crons" && item) openCronById(item);
   if (view === "webhooks" && item) openWebhookById(item);
   if (view === "skills" && item) openSkillById(item);
@@ -254,7 +296,7 @@ const ICON = {
   contexts: Folder,
   files: Files,
   keychain: KeyRound,
-  deploys: Rocket,
+  apps: Rocket,
   webhooks: Webhook,
   crons: Clock,
   loops: Repeat,
@@ -315,7 +357,7 @@ export async function exitImpersonation(): Promise<void> {
   } catch {
     void 0;
   }
-  window.location.href = ADMIN_HOME_URL;
+  window.location.href = adminHomeUrl();
 }
 
 function impersonationBanner(by: string) {
@@ -343,7 +385,7 @@ function gateShell(body: unknown) {
     <div class="signin">
       <div class="signin-panel">
         <div class="signin-brand">
-          ${brandMark()}<span>${brandName()}</span>
+          ${brandMark()}<span class="brand-name">${brandName()}</span>
           ${authMode === "dev" ? html`<span class="dev-chip">DEV</span>` : nothing}
         </div>
         ${body}
@@ -488,12 +530,17 @@ function gateFor(mode: AuthMode): AuthGate {
   return mode === "dev" ? { kind: "dev" } : { kind: "portal" };
 }
 
+onNotificationStateChange(() => {
+  if (shellMounted) mountShell();
+});
+
 export function mountShell(): void {
   applySavedSidebarWidth();
   const impersonatedBy = appState.me?.impersonatedBy ?? null;
-  let banner: TemplateResult | typeof nothing = nothing;
+  let banner: TemplateResult | typeof nothing;
   if (impersonatedBy) banner = impersonationBanner(impersonatedBy);
   else if (authMode === "dev") banner = devBanner(appState.me?.user ?? "");
+  else banner = notificationPrompt();
   render(
     html`
       ${banner}
@@ -598,8 +645,8 @@ export function renderSidebarFooter(): void {
         }
       </div>
       ${
-        can("admin")
-          ? html`<a class="icon-btn subtle" href=${ADMIN_HOME_URL} aria-label="Admin" ${tip("Admin")}>
+        can("admin") || can("owner")
+          ? html`<a class="icon-btn subtle" href=${adminHomeUrl()} aria-label="Admin" ${tip("Admin")}>
               ${icon(ShieldUser, 17)}
             </a>`
           : nothing
@@ -640,6 +687,8 @@ export function renderSidebarTop(): void {
       ${icon(glyph, 17)}<span>${label}</span>
     </button>`;
   const newChatLabel = splitState.active ? "New session" : "Create New Chat";
+  const personas = personasState.enabled ? personasState.list : [];
+  const projects = contextsState.list.filter((c) => Boolean(c.project));
   render(
     html`
       <nav class="nav quick-nav" @click=${onNavClick}>
@@ -654,11 +703,80 @@ export function renderSidebarTop(): void {
           openBrowse();
         })}
       </nav>
-      <div class="nav new-chat-nav">
+      <div class="nav new-chat-nav menu-control form-menu-control" data-align="right" data-drop="down">
         ${actionRow(ICON.newChat, newChatLabel, () => {
+          closeFormMenus();
           hideTooltip();
           startNewChat();
         })}
+        <button
+          class="navrow menu-button new-chat-menu-btn"
+          type="button"
+          aria-label="More chat options"
+          aria-haspopup="menu"
+          aria-expanded="false"
+          ${tip("More chat options")}
+          @click=${(e: Event) => {
+            hideTooltip();
+            toggleFormMenu(e);
+            if (!contextsState.loaded) void ensureContexts();
+          }}
+        >
+          ${icon(ChevronDown, 15)}
+        </button>
+        <div class="menu-popover" role="menu" hidden>
+          <button class="menu-option" type="button" role="menuitem" @click=${startHiddenChatFromMenu}>
+            <span class="new-chat-menu-icon" aria-hidden="true">${icon(Ghost, 15)}</span>
+            <span class="menu-option-copy"><span class="menu-option-label">Hidden chat</span></span>
+          </button>
+          ${
+            personas.length
+              ? html`
+                  <div class="new-chat-menu-sep" role="separator"></div>
+                  <div class="new-chat-menu-head" role="presentation">Bots</div>
+                  ${personas.map(
+                    (persona) => html`
+                      <button
+                        class="menu-option"
+                        type="button"
+                        role="menuitem"
+                        @click=${() => startPersonaChatFromMenu(persona.id)}
+                      >
+                        <span class="new-chat-menu-icon" aria-hidden="true">${personaGlyph(persona.id, 15)}</span>
+                        <span class="menu-option-copy"
+                          ><span class="menu-option-label" dir="auto">${persona.name}</span></span
+                        >
+                      </button>
+                    `,
+                  )}
+                `
+              : nothing
+          }
+          ${
+            projects.length
+              ? html`
+                  <div class="new-chat-menu-sep" role="separator"></div>
+                  <div class="new-chat-menu-head" role="presentation">Projects</div>
+                  ${projects.map((context) => {
+                    const label = context.project!.name.trim() || context.name || "Project";
+                    return html`
+                      <button
+                        class="menu-option"
+                        type="button"
+                        role="menuitem"
+                        @click=${() => startProjectChatFromMenu(context.scopeId, label)}
+                      >
+                        <span class="new-chat-menu-icon" aria-hidden="true"
+                          >${projectIconTpl(context.project!.icon, 15) ?? icon(Folder, 15)}</span
+                        >
+                        <span class="menu-option-copy"><span class="menu-option-label" dir="auto">${label}</span></span>
+                      </button>
+                    `;
+                  })}
+                `
+              : nothing
+          }
+        </div>
       </div>
       ${sessionSelectionBar() ?? nothing}
     `,
@@ -679,10 +797,12 @@ export function syncDocumentTitle(): void {
         sessionId: state.sessionId,
         threadRef: state.threadRef,
       });
+  let title = active ? sessionTitle(active) : null;
+  if (state.ephemeral) title = "Hidden chat";
   updateDocumentTitle(
     appState.currentView,
-    active ? sessionTitle(active) : null,
-    Boolean(active || (!splitState.active && state.threadRef)),
+    title,
+    Boolean(active || (!splitState.active && (state.threadRef || state.ephemeral))),
   );
 }
 
@@ -767,8 +887,8 @@ function showView(v: View): void {
     case "keychain":
       void renderConnectors();
       break;
-    case "deploys":
-      void renderDeploys();
+    case "apps":
+      void renderApps();
       break;
     case "memory":
       void renderMemory();
@@ -838,8 +958,8 @@ function refreshActiveView(v: View): void {
       clearConnectorNotice();
       void renderConnectors();
       break;
-    case "deploys":
-      void renderDeploys();
+    case "apps":
+      void renderApps();
       break;
     case "memory":
       void renderMemory();
@@ -942,6 +1062,7 @@ onPhoneChange((phone) => {
 
 function setSidebarOpen(open: boolean, moveFocus = true): void {
   if (open && isPhone()) document.dispatchEvent(new CustomEvent("qm:close-overlays"));
+  if (!open) closeFormMenus();
   sidebarOpen = open;
   (appEl as HTMLElement).querySelector(".layout")?.classList.toggle("sidebar-closed", !sidebarOpen);
   (appEl as HTMLElement).querySelector(".sidebar")?.setAttribute("data-tip-placement", open ? "top" : "right");
@@ -1018,6 +1139,7 @@ window.addEventListener("popstate", () => {
 });
 
 document.addEventListener("visibilitychange", reloadIntoServedRelease);
+window.addEventListener("online", reloadIntoServedRelease);
 
 window.addEventListener("focus", () => {
   if (!appState.me || reloadIntoServedRelease()) return;
@@ -1095,6 +1217,8 @@ export async function boot(): Promise<void> {
   markDesktopEmbed(appEditEmbed);
   const prefillRoute = wanted === null || wanted === "new";
   const prefill = prefillRoute && !wantedSession ? (params.get("q")?.slice(0, 20_000) ?? null) : null;
+  const onboard = wanted === "onboard" && !wantedSession;
+  const explicitChat = Boolean(wantedSession) || wanted === "app-edit" || prefill !== null || onboard;
   const chatsLink = wanted === null || wanted === "chats";
   const linkedId = wantedSession && chatsLink ? wantedSession : null;
   let transcriptUnavailable = false;
@@ -1132,6 +1256,7 @@ export async function boot(): Promise<void> {
   appState.me = (await r.json()) as Me;
   void initializeBrowserErrors(appState.me);
   void initializeAnalytics(appState.me, isView(wanted) && canView(wanted) ? wanted : "chats");
+  void ensureContexts();
   void loadPersonas().then(() => {
     notifyPanesChanged();
     for (const conversation of allConversations()) conversation.redraw();
@@ -1144,7 +1269,7 @@ export async function boot(): Promise<void> {
     return;
   }
   const sessions = refreshSessions({ showLoading: true });
-  const personalScope = `personal:${appState.me.user}`;
+  const personalScope = appState.me.personalScope;
   const prefetchedConfig = await runtimeConfigFetch;
   const runtimeConfig =
     prefetchedConfig?.scopeId === personalScope ? prefetchedConfig : await fetchRuntimeConfig(personalScope);
@@ -1156,6 +1281,10 @@ export async function boot(): Promise<void> {
   renderList();
   shellMounted = true;
   ensureDeliveryStream();
+  startNotifications(
+    (sessionId) => void openSessionAtMessage(sessionId, null, undefined, "push"),
+    (sessionId) => openConversationIds().includes(sessionId),
+  );
   warmDeferredChunks();
   void refreshInbox({ silent: true });
   const connectedProvider = params.get("status") === "connected" ? params.get("connector") : null;
@@ -1163,7 +1292,7 @@ export async function boot(): Promise<void> {
   const viewIntent = isView(wanted) && canView(wanted) && wanted !== "chats";
   const restoreLast = viewIntent || !(await openNewChatFetch);
   if (restoreLast) loadPersistedSplit();
-  if (restoreLast && !wantedSession && wanted !== "app-edit" && prefill === null) {
+  if (restoreLast && !explicitChat) {
     const restore = adoptRemoteSplit(remoteSplitFetch).then(async () => {
       if (viewIntent && restoredCanvasNeedsSessionList()) await sessions;
     });
@@ -1174,7 +1303,7 @@ export async function boot(): Promise<void> {
     if (!viewIntent) await restore;
   }
 
-  const bareEntry = !viewIntent && !wantedSession && wanted !== "app-edit" && !connectedProvider;
+  const bareEntry = !viewIntent && !explicitChat && !connectedProvider;
   if (restoreLast && bareEntry && !restoredCanvasNeedsSessionList()) mountRestoredCanvas(true);
 
   if (wantedSession && !viewIntent && wanted !== "app-edit") {
@@ -1203,11 +1332,13 @@ export async function boot(): Promise<void> {
       const status = params.get("status");
       if (provider && status) noteConnectorResult(provider, status);
     }
-    if (wanted === "contexts" || wanted === "files" || wanted === "deploys") {
+    if (wanted === "contexts" || wanted === "files" || wanted === "apps") {
       const scope =
         params.get("scope") ?? (wantedItem ? resolveProjectScope(await ensureContexts(), wantedItem) : null);
       if (scope) contextsState.selected = scope;
     }
+    const linkedFile = wanted === "files" ? params.get("file") : null;
+    if (linkedFile) openFileById(linkedFile);
     openViewAt(wanted as View, wantedItem, "push");
     return;
   }
@@ -1219,6 +1350,13 @@ export async function boot(): Promise<void> {
     saveDraft(newChatDraftKey(appState.me.user), prefill);
     exitSplitIfActive();
     mainConversation().newChat();
+    return;
+  }
+
+  if (onboard) {
+    history.replaceState(null, "", deepLinkPath(UI_BASE, "chats", null));
+    exitSplitIfActive();
+    mainConversation().newChat(undefined, welcomeThreadRef(appState.me.user));
     return;
   }
 

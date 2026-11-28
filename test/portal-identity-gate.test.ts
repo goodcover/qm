@@ -5,12 +5,12 @@ import type { Server } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type BuiltApp } from "../src/wiring.ts";
-import { buildApp } from "./support/build-app.ts";
+import { type Core } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { createServer, createInsecureTestServer } from "../src/api/server.ts";
 import { mintSignedPayload } from "../src/auth/signed-token.ts";
 import { testConfig } from "./support/test-config.ts";
-import { scopeId } from "../src/types.ts";
+import { scopeId, personalScope } from "../src/types.ts";
 import { signedHeaders } from "../plugins/chassis/src/core-client.ts";
 import { authBrokerRoutes } from "../src/api/routes/auth-broker.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
@@ -23,19 +23,17 @@ const PID = "portal-only-identity-secret-for-tests-01";
 describe("user-scoped routes require a portal-verified actor when enforcement is on", () => {
   let server: Server;
   let base: string;
-  let built: BuiltApp;
+  let built: Core;
 
   const token = async (p: string, secret = PID) => mintSignedPayload({ p, exp: Date.now() + 60_000 }, secret);
 
   before(async () => {
     built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "pid-gate-")) }));
     server = createInsecureTestServer(built.app, {
+      ...testCore(built),
       capabilitySecret: CAP,
       portalIdentitySecret: PID,
       requireSignedPortalIdentity: true,
-      scheduler: built.scheduler,
-      identity: built.identity,
-      sessionShares: built.sessionShares,
     });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -78,6 +76,7 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
     assert.ok(claimed?.leaseToken);
     await built.runs.complete(run.id, claimed.leaseToken, { status: "ok", reply: "owner-only result" });
     const strictServer = createServer(built.app, {
+      ...testCore(built),
       replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SOURCE,
       capabilitySecret: CAP,
@@ -112,8 +111,12 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
     }
   });
 
-  it("production implies signed identity on the raw deployment proxy", async () => {
-    const prodServer = createInsecureTestServer(built.app, { production: true, portalIdentitySecret: PID });
+  it("production implies signed identity on the raw app proxy", async () => {
+    const prodServer = createInsecureTestServer(built.app, {
+      ...testCore(built),
+      production: true,
+      portalIdentitySecret: PID,
+    });
     await new Promise<void>((resolve) => prodServer.listen(0, resolve));
     try {
       const prodBase = `http://localhost:${(prodServer.address() as AddressInfo).port}`;
@@ -135,7 +138,7 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
     for (const path of [
       "/v1/memory?principalId=",
       "/v1/spend?principalId=",
-      "/v1/contexts/channel%3AC1/ambient-policy?principalId=",
+      "/v1/contexts/personal%3AU1/ambient-policy?principalId=",
       "/v1/sessions/s1/background?viewer=",
       "/v1/shared-sessions/token?viewer=",
       "/v1/shared-sessions/token/files/file?viewer=",
@@ -223,7 +226,7 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
 
   it("direct cron reads and mutations require the portal actor as principalId", async () => {
     const cron = await built.app.createCron({
-      ownerScopeId: "personal:U1",
+      ownerScopeId: personalScope("U1"),
       owner: "U1",
       createdBy: "U1",
       schedule: { everyMs: 60_000 },
@@ -279,11 +282,11 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
     );
   });
 
-  it("binds webhook, deployment, and approval routes to the verified actor", async () => {
+  it("binds webhook, app, and approval routes to the verified actor", async () => {
     const alice = await token("U1");
     const aliceHeaders = { "content-type": "application/json", "x-portal-identity": alice };
     const webhook = await built.app.createWebhook({
-      ownerScopeId: "personal:U2",
+      ownerScopeId: personalScope("U2"),
       owner: "U2",
       createdBy: "U2",
       action: "private webhook",
@@ -308,7 +311,7 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
       404,
     );
 
-    const deployment = {
+    const publishedApp = {
       id: "deployment-u2",
       ownerScopeId: scopeId("personal", "U2"),
       createdBy: "U2",
@@ -317,10 +320,10 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
       endpoint: null,
       versions: [{ version: 1, createdAt: Date.now(), entrypoint: "node app.js", snapshotDir: "" }],
     };
-    built.app.getDeployment = async (id) => (id === deployment.id ? deployment : null);
-    built.app.listDeploymentsForViewer = async () => [];
-    built.app.canManageDeployment = async (_id, caller) => caller.actorId === "U2";
-    assert.equal((await fetch(`${base}/v1/deployments?principalId=U2`, { headers: aliceHeaders })).status, 403);
+    built.app.getApp = async (id) => (id === publishedApp.id ? publishedApp : null);
+    built.app.listAppsForViewer = async () => [];
+    built.app.canManageApp = async (_id, caller) => caller.actorId === "U2";
+    assert.equal((await fetch(`${base}/v1/apps?principalId=U2`, { headers: aliceHeaders })).status, 403);
     for (const [suffix, body] of [
       ["name", { name: "stolen" }],
       ["display-name", { displayName: "Stolen" }],
@@ -328,12 +331,12 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
       ["rollback", { version: 1 }],
       ["redeploy", { entrypoint: "node app.js", files: [] }],
     ] as const) {
-      const response = await fetch(`${base}/v1/deployments/${deployment.id}/${suffix}`, {
+      const response = await fetch(`${base}/v1/apps/${publishedApp.id}/${suffix}`, {
         method: "POST",
         headers: aliceHeaders,
         body: JSON.stringify(body),
       });
-      assert.equal(response.status, 403, `deployment ${suffix}`);
+      assert.equal(response.status, 403, `app ${suffix}`);
     }
 
     await built.config.setCommandPolicy(scopeId("org", "default-org"), {
@@ -380,7 +383,7 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
       ["POST", "/v1/webhooks/w1/enable"],
       ["POST", "/v1/loops/l1/triage/preview"],
       ["GET", "/v1/loops/l1/items/i1/image"],
-      ["GET", "/v1/deployments/d1"],
+      ["GET", "/v1/apps/d1"],
     ];
     for (const [method, path] of queryRoutes) {
       const sep = path.includes("?") ? "&" : "?";
@@ -402,8 +405,8 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
       ["PATCH", "/v1/projects/p1", { name: "renamed" }],
       ["PUT", "/v1/projects/p1/slack-channel", { channel: "C1" }],
       ["DELETE", "/v1/projects/p1/slack-channel", {}],
-      ["PUT", "/v1/runtime-config", { scopeId: "personal:U1", inherit: true }],
-      ["PUT", "/v1/channel-header-pin", { scopeId: "personal:U1", on: true }],
+      ["PUT", "/v1/runtime-config", { scopeId: personalScope("U1"), inherit: true }],
+      ["PUT", "/v1/channel-header-pin", { scopeId: personalScope("U1"), on: true }],
       ["POST", "/v1/ui/canvases/s1", { pinned: true }],
       ["POST", "/v1/ui/observe/c1/result", { snapshot: {} }],
       ["POST", "/v1/suggested-activities", {}],
@@ -431,28 +434,28 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
     }
   });
 
-  it("deployment, cron and webhook handlers refuse a missing principal even without enforced identity", async () => {
-    const open = createInsecureTestServer(built.app, {});
+  it("app, cron and webhook handlers refuse a missing principal even without enforced identity", async () => {
+    const open = createInsecureTestServer(built.app, testCore(built));
     await new Promise<void>((resolve) => open.listen(0, resolve));
     try {
       const openBase = `http://localhost:${(open.address() as AddressInfo).port}`;
       const cron = await built.app.createCron({
-        ownerScopeId: "personal:U1",
+        ownerScopeId: personalScope("U1"),
         owner: "U1",
         createdBy: "U1",
         schedule: { everyMs: 60_000 },
         action: "private task",
       });
       const webhook = await built.app.createWebhook({
-        ownerScopeId: "personal:U1",
+        ownerScopeId: personalScope("U1"),
         owner: "U1",
         createdBy: "U1",
         action: "private webhook",
         verification: { scheme: "hmac-sha256", secret: "webhook-secret" },
       });
       for (const [method, path, status] of [
-        ["GET", "/v1/deployments", 400],
-        ["GET", "/v1/deployments/d1", 400],
+        ["GET", "/v1/apps", 400],
+        ["GET", "/v1/apps/d1", 400],
         ["GET", "/v1/crons", 400],
         ["GET", `/v1/crons/${encodeURIComponent(cron.id)}`, 404],
         ["DELETE", `/v1/crons/${encodeURIComponent(cron.id)}`, 404],

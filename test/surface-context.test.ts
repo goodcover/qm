@@ -5,8 +5,8 @@ import type { Server } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type BuiltApp } from "../src/wiring.ts";
-import { buildApp } from "./support/build-app.ts";
+import { type Core } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { createServer } from "../src/api/server.ts";
 import { scopeId } from "../src/types.ts";
 import { mintCapabilityToken, verifyCapabilityToken, CAPABILITY_TTL_MS } from "../src/auth/capability-token.ts";
@@ -14,13 +14,14 @@ import { signedRequestHeaders } from "../plugins/chassis/src/source-auth-sign.ts
 import { testConfig } from "./support/test-config.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 import { testDatabaseUrl } from "./support/test-database.ts";
+import { liveRunBinding, liveRunStore } from "./support/live-run.ts";
 
 const SECRET = "surface-context-test-secret".repeat(3);
 
 describe("surface-context pulls", async () => {
   let server: Server;
   let base: string;
-  let built: BuiltApp;
+  let built: Core;
 
   const cap = (overrides: Record<string, unknown> = {}) =>
     mintCapabilityToken(
@@ -29,6 +30,7 @@ describe("surface-context pulls", async () => {
         scopeId: scopeId("channel", "C9"),
         destination: { type: "slack", target: "C9:1700.0001", audienceScopeId: scopeId("channel", "C9") },
         exp: Date.now() + CAPABILITY_TTL_MS,
+        ...liveRunBinding("U1"),
         ...overrides,
       },
       SECRET,
@@ -76,8 +78,10 @@ describe("surface-context pulls", async () => {
       }),
     );
     server = createServer(built.app, {
+      ...testCore(built),
       replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
+      runs: liveRunStore(),
     });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -141,9 +145,9 @@ describe("surface-context pulls", async () => {
     assert.equal((await asking).status, 200);
   });
 
-  it("only live capabilities supply the original requester target, ignoring body overrides", async () => {
+  it("only capabilities carrying a person's authority supply the original requester target, ignoring body overrides", async () => {
     for (const path of ["/v1/surface-context", "/v1/surface-file"]) {
-      for (const liveActor of [true, false]) {
+      for (const personAuthority of [true, false]) {
         const asking = post(
           path,
           {
@@ -151,10 +155,13 @@ describe("surface-context pulls", async () => {
             ts: "1700.1",
             rateLimitRecipient: { target: "SECRET", user: "OTHER" },
           },
-          { "x-agent-capability": await cap({ liveActor }) },
+          { "x-agent-capability": await cap({ internalAudience: true, personAuthority }) },
         );
         const query = await fulfillNext(() => ({ messages: [] }));
-        assert.deepEqual(query.rateLimitRecipient, liveActor ? { target: "C9:1700.0001", user: "U1" } : undefined);
+        assert.deepEqual(
+          query.rateLimitRecipient,
+          personAuthority ? { target: "C9:1700.0001", user: "U1" } : undefined,
+        );
         await asking;
       }
     }
@@ -291,13 +298,14 @@ describe("surface-context pulls", async () => {
       {
         "x-agent-capability": await cap({
           botActor: true,
-          liveActor: true,
+          internalAudience: true,
+          personAuthority: true,
           members: [{ id: "U1", type: "internal" }],
         }),
       },
     );
     const query = await fulfillNext(() => ({
-      file: { blobId: "blob-42", name: "wave.png", sizeBytes: 3, mimetype: "image/png", author: "Alice" },
+      attachments: [{ blobId: "blob-42", name: "wave.png", sizeBytes: 3, mimetype: "image/png", author: "Alice" }],
     }));
     assert.equal(query.channelId, "C-ENG");
     assert.deepEqual(query.file, { ts: "1699.5", name: "wave.png" });
@@ -312,7 +320,7 @@ describe("surface-context pulls", async () => {
     assert.equal(token!.aud, "blob-transfer");
     assert.deepEqual(token!.blob, { dir: "read", id: "blob-42" }, "the token moves this one blob, read-only");
     assert.equal(token!.botActor, true);
-    assert.equal(token!.liveActor, true);
+    assert.equal(token!.personAuthority, true);
     assert.deepEqual(token!.members, [{ id: "U1", type: "internal" }]);
   });
 
@@ -322,7 +330,7 @@ describe("surface-context pulls", async () => {
       { ts: "1700.2", threadTs: "1700.0001" },
       { "x-agent-capability": await cap() },
     );
-    const query = await fulfillNext(() => ({ file: { blobId: "b2", name: "notes.txt", sizeBytes: 9 } }));
+    const query = await fulfillNext(() => ({ attachments: [{ blobId: "b2", name: "notes.txt", sizeBytes: 9 }] }));
     assert.equal(query.conversationTarget, "C9:1700.0001");
     assert.deepEqual(query.file, { ts: "1700.2", threadTs: "1700.0001" });
     assert.equal((await asking).status, 200);
@@ -343,7 +351,7 @@ describe("surface-context pulls", async () => {
       { channel: "warroom", ts: "1.0" },
       { "x-agent-capability": await cap({ actorId: "U-member" }) },
     );
-    const query = await fulfillNext(() => ({ file: { blobId: "b3", name: "secret.pdf", sizeBytes: 1 } }));
+    const query = await fulfillNext(() => ({ attachments: [{ blobId: "b3", name: "secret.pdf", sizeBytes: 1 }] }));
     assert.equal(query.channelId, "C-SECRET");
     assert.equal((await asking).status, 200);
   });

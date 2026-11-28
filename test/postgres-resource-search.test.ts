@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { createPgPool } from "../src/persistence/pg-pool.ts";
 import { createPostgresResourceSearch } from "../src/search/resource-search.ts";
 import { seedTestTenant } from "./support/test-tenant.ts";
+import { personalScope } from "../src/types.ts";
 
 const database = process.env.DATABASE_URL;
 test(
@@ -30,7 +31,7 @@ test(
           return pg.q(sql, params, options);
         },
       });
-      for (const kind of ["skills", "crons", "deploys", "webhooks"] as const) await store.search(kind, "zanzibar", 50);
+      for (const kind of ["skills", "crons", "apps", "webhooks"] as const) await store.search(kind, "zanzibar", 50);
       for (const [table, record] of [
         [
           "skills",
@@ -63,9 +64,15 @@ test(
       ] as const) {
         await pg.q(`INSERT INTO ${table} (id, json) VALUES ($1, $2)`, [
           "hit",
-          JSON.stringify({ id: "hit", ...record, owner: "U1", ownerScopeId: "personal:U1", scopeId: "personal:U1" }),
+          JSON.stringify({
+            id: "hit",
+            ...record,
+            owner: "U1",
+            ownerScopeId: personalScope("U1"),
+            scopeId: personalScope("U1"),
+          }),
         ]);
-        const kind = table === "deployments" ? "deploys" : table;
+        const kind = table === "deployments" ? "apps" : table;
         const rows = await store.search(kind, "zanz release", 50);
         const actualSql = searchSql;
         const actualParams = searchParams;

@@ -28,6 +28,7 @@ export default {
         "scripts/dev/twin-instance.ts",
         "scripts/dev/twin-multiws-check.ts",
         "scripts/dev/twin-pump.ts",
+        "scripts/backfill-memory-sensitivity.ts",
         "scripts/migrate-principals-to-email.mjs",
         "scripts/mine-slack-scenarios.ts",
         "scripts/skills-materialize-smoke.ts",
@@ -42,6 +43,7 @@ export default {
       paths: {
         "./agent.mjs": ["cli/templates/aws/microvm-agent/agent.mjs"],
       },
+      ignoreDependencies: ["yaml"],
     },
     desktop: {
       entry: [

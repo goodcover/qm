@@ -42,7 +42,13 @@ once at startup; an invalid value fails startup. Tokens already issued keep the
 lifetime they were minted with. Revocation and scope checks still apply to
 non-expiring tokens. This does not remove run/lease, background-job, provider, or
 credential lifetime limits. Non-expiring bearer tokens increase exposure if leaked;
-keep the default unless unattended work requires longer access.
+keep the default unless background work requires longer access.
+
+A turn token carries `personAuthority` when the turn acts for a person: their own turn, a
+fire of a cron, loop, webhook or monitor they own, or a subagent of either, when everyone who
+will see its output is inside the organization. A background job
+keeps its turn's authority until the token expires. Steps that need the person's sign-off
+raise an approval card instead of reading the token.
 
 Deploy the updated verifier to every core and worker, and any separately deployed
 egress proxy, before enabling no expiry. Older verifiers reject `exp: 0`.

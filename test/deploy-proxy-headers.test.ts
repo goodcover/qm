@@ -10,15 +10,17 @@ import { createAdminService } from "../src/admin/admin-service.ts";
 import { signRequest } from "../src/auth/source-auth.ts";
 import { testAdminGrantStore, testDatabaseUrl, testUsers } from "./support/test-database.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { personalScope } from "../src/types.ts";
+import { testCore } from "./support/build-app.ts";
 
 function appWith(endpoint: Record<string, unknown>): App {
   return {
     tenantFor: async () => TEST_TENANT,
-    reachDeployment: async () => ({ status: "ok", endpoint }),
+    reachApp: async () => ({ status: "ok", endpoint }),
   } as unknown as App;
 }
 
-test("/d/ proxy attaches the endpoint's proxyHeaders — the internal path authenticates to a token-gated deployment", async () => {
+test("/d/ proxy attaches the endpoint's proxyHeaders — the internal path authenticates to a token-gated app", async () => {
   let seenCookie: string | undefined;
   const upstream = createHttpServer((req, res) => {
     seenCookie = req.headers.cookie;
@@ -29,6 +31,7 @@ test("/d/ proxy attaches the endpoint's proxyHeaders — the internal path authe
 
   const server = createInsecureTestServer(
     appWith({ host: "127.0.0.1", port: upstreamPort, proxyHeaders: { cookie: "dpl_access=tok" } }),
+    testCore(),
   );
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -71,6 +74,7 @@ test("/d/ proxy multiplexes concurrent requests over one HTTP/2 session", async 
       httpVersion: "2",
       proxyHeaders: { "X-aws-proxy-auth": "vm-token" },
     }),
+    testCore(),
   );
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -96,7 +100,7 @@ test("/d/ proxy multiplexes concurrent requests over one HTTP/2 session", async 
     assert.equal(await afterAbort.text(), "/after-abort");
     assert.equal(sessionCount, 1, "aborting one SSE stream keeps the shared session alive");
   } finally {
-    await new Promise<void>((r) => server.close(() => r()));
+    await new Promise<void>((r) => server.close(() => r()).closeAllConnections());
     for (const session of sessions) session.destroy();
     await new Promise<void>((r) => upstream.close(() => r()));
   }
@@ -120,7 +124,10 @@ test("/d/ proxy retires a GOAWAY session even while an SSE stream is open", asyn
   upstream.on("session", (session) => sessions.push(session));
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort, httpVersion: "2" }));
+  const server = createInsecureTestServer(
+    appWith({ host: "127.0.0.1", port: upstreamPort, httpVersion: "2" }),
+    testCore(),
+  );
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
 
@@ -192,6 +199,7 @@ test("/d/ proxy retries a GOAWAY-refused GET once but never replays a POST body"
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
   const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort, httpVersion: "2" }), {
+    ...testCore(),
     deployDialTimeoutMs: 30,
   });
   server.listen(0);
@@ -247,7 +255,7 @@ test("/d/ proxy keeps the shared HTTP/2 session when one request has invalid hea
   const upstreamPort = (upstream.address() as AddressInfo).port;
   const app = {
     tenantFor: async () => TEST_TENANT,
-    reachDeployment: async () => ({
+    reachApp: async () => ({
       status: "ok",
       endpoint: {
         host: "127.0.0.1",
@@ -257,7 +265,7 @@ test("/d/ proxy keeps the shared HTTP/2 session when one request has invalid hea
       },
     }),
   } as unknown as App;
-  const server = createInsecureTestServer(app);
+  const server = createInsecureTestServer(app, testCore());
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
 
@@ -296,6 +304,7 @@ test("/d/ proxy never retries after an HTTP/2 timeout has committed a 504", asyn
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
   const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort, httpVersion: "2" }), {
+    ...testCore(),
     deployDialTimeoutMs: 30,
   });
   server.listen(0);
@@ -328,7 +337,10 @@ test("/d/ proxy resets the downstream response when an HTTP/2 body is truncated"
   });
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort, httpVersion: "2" }));
+  const server = createInsecureTestServer(
+    appWith({ host: "127.0.0.1", port: upstreamPort, httpVersion: "2" }),
+    testCore(),
+  );
   server.listen(0);
   const port = (server.address() as AddressInfo).port;
 
@@ -351,7 +363,7 @@ test("/d/ proxy resets the downstream response when an HTTP/2 body is truncated"
   }
 });
 
-test("/d/ proxy returns 504 instead of hanging when the deployment accepts but never responds", async () => {
+test("/d/ proxy returns 504 instead of hanging when the app accepts but never responds", async () => {
   const held: import("node:net").Socket[] = [];
   const upstream = createHttpServer((req) => {
     held.push(req.socket);
@@ -360,6 +372,7 @@ test("/d/ proxy returns 504 instead of hanging when the deployment accepts but n
   const upstreamPort = (upstream.address() as AddressInfo).port;
 
   const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), {
+    ...testCore(),
     deployDialTimeoutMs: 200,
   });
   server.listen(0);
@@ -384,7 +397,7 @@ test("/d/ proxy sends no extra headers when the endpoint declares none", async (
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
 
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }));
+  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), testCore());
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   try {
@@ -397,7 +410,7 @@ test("/d/ proxy sends no extra headers when the endpoint declares none", async (
   }
 });
 
-test("admin deployment proxy bypasses deployment ACL after admin auth and audits the visit", async () => {
+test("admin app proxy bypasses app ACL after admin auth and audits the visit", async () => {
   let upstreamUrl = "";
   const upstream = createHttpServer((req, res) => {
     upstreamUrl = req.url ?? "";
@@ -410,8 +423,8 @@ test("admin deployment proxy bypasses deployment ACL after admin auth and audits
   let bypassAcl: boolean | undefined;
   const app = {
     tenantFor: async () => TEST_TENANT,
-    getDeployment: async (id: string) => (id === "d1" ? { id: "d1", ownerScopeId: "personal:U1" } : null),
-    reachDeployment: async (_id: string, _principal: string, opts?: { bypassAcl?: boolean }) => {
+    getApp: async (id: string) => (id === "d1" ? { id: "d1", ownerScopeId: personalScope("U1") } : null),
+    reachApp: async (_id: string, _principal: string, opts?: { bypassAcl?: boolean }) => {
       bypassAcl = opts?.bypassAcl;
       return opts?.bypassAcl
         ? { status: "ok", endpoint: { host: "127.0.0.1", port: upstreamPort } }
@@ -420,6 +433,7 @@ test("admin deployment proxy bypasses deployment ACL after admin auth and audits
   } as unknown as App;
   const SECRET = "admin-deploy-proxy-secret".repeat(3);
   const server = createServer(app, {
+    ...testCore(),
     replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
     admin: createAdminService(testAdminGrantStore(), { users: testUsers() }),
     signingSecret: SECRET,
@@ -432,7 +446,7 @@ test("admin deployment proxy bypasses deployment ACL after admin auth and audits
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   try {
-    const path = "/v1/admin/deployments/d1/proxy/hello?x=1";
+    const path = "/v1/admin/apps/d1/proxy/hello?x=1";
     const actor = "admin-alice@default-org";
     const ts = Math.floor(Date.now() / 1000);
     const res = await fetch(`${base}${path}`, {
@@ -450,9 +464,9 @@ test("admin deployment proxy bypasses deployment ACL after admin auth and audits
       auditEvents.some(
         (e) =>
           e.principalId === "admin-alice" &&
-          e.action === "deployment.visit" &&
+          e.action === "app.visit" &&
           e.resource === "d1" &&
-          e.scopeLabel === "personal:U1",
+          e.scopeLabel === personalScope("U1"),
       ),
     );
   } finally {
@@ -479,7 +493,7 @@ test("/d/ proxy forwards the client's content-type and body with an explicit con
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
 
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }));
+  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), testCore());
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   try {
@@ -517,7 +531,7 @@ test("/d/ proxy buffers a chunked client body into an explicit content-length up
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
 
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }));
+  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), testCore());
   server.listen(0);
   const port = (server.address() as AddressInfo).port;
   try {
@@ -565,6 +579,7 @@ test("/d/ proxy forwards client cookies but scrubs the dpl_access gate token, an
 
   const server = createInsecureTestServer(
     appWith({ host: "127.0.0.1", port: upstreamPort, proxyHeaders: { "X-aws-proxy-auth": "vm-token" } }),
+    testCore(),
   );
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -597,7 +612,7 @@ test("/d/ proxy strips headers the client names in its own Connection header (dy
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
 
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }));
+  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), testCore());
   server.listen(0);
   const port = (server.address() as AddressInfo).port;
   try {
@@ -640,7 +655,7 @@ test("/d/ proxy strips fixed and Connection-named hop-by-hop response headers", 
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
 
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }));
+  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), testCore());
   server.listen(0);
   const port = (server.address() as AddressInfo).port;
   try {
@@ -670,7 +685,7 @@ test("/d/ proxy scrubs the dpl_access gate cookie even with stray whitespace aro
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
 
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }));
+  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), testCore());
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
   try {

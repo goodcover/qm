@@ -1,5 +1,5 @@
 import type { ProcessSandbox, ProcessState, SandboxHandle } from "../sandbox/sandbox.ts";
-import type { ProcessRegistry, ProcessStatus } from "../processes/process-registry.ts";
+import type { JobStarter, ProcessRecord, ProcessRegistry, ProcessStatus } from "../processes/process-registry.ts";
 import type { ProcessCredentialFiles } from "../credentials/execute-files.ts";
 import { awaitProcessExit } from "../sandbox/await-process-exit.ts";
 import { pollProcess } from "../sandbox/process-poll.ts";
@@ -17,6 +17,7 @@ export interface BackgroundExecBrokerDeps {
   scopeId: string;
   sessionRef?: string;
   runId?: string;
+  starter?: JobStarter;
   ttlMs?: number;
   ttlMaxMs?: number;
   pollMs?: number;
@@ -103,6 +104,11 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
     await deps.registry.markStatus(processId, status);
     await deps.onExit?.(handle, processId);
   };
+  const assertSteerable = async (rec: ProcessRecord) => {
+    if (deps.starter?.botActor !== true || !rec.credentialsPending) return;
+    if ((await deps.registry.credentialFiles(rec.processId))?.sources.some((source) => source.writeback))
+      throw new Error("a bot's turn can't send input to or stop a background job that saves a sign-in");
+  };
   return {
     async handleFor(processId) {
       const rec = await deps.registry.get(processId);
@@ -123,17 +129,16 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
       const redacted = redactCommand(normalized, handle.env);
 
       let processId =
-        redacted === normalized && !credentials
-          ? ((await deps.registry.listByScope(deps.scopeId)).find(
-              (r) =>
-                r.kind === "background" &&
-                r.command === redacted &&
-                r.status === "running" &&
-                r.sandboxId === sandboxId,
-            )?.processId ?? null)
+        redacted === normalized && !credentials && deps.starter
+          ? await deps.registry.runningJobStartedBy(deps.starter, {
+              scopeId: deps.scopeId,
+              sandboxId,
+              command: redacted,
+            })
           : null;
 
       if (processId) {
+        await deps.assertComputerUsable?.(sandboxId);
         const existingProcessId = processId;
         try {
           const read = await deps.sandbox.readProcess(handle, existingProcessId, {
@@ -245,6 +250,7 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
       if (!rec || rec.scopeId !== deps.scopeId || rec.kind !== "background") {
         throw new Error("no such background job");
       }
+      await assertSteerable(rec);
       if (rec.sandboxId && rec.sandboxId !== handle.resourceId) {
         if (!deps.provisionSandbox) throw new Error("background job sandbox is unavailable");
         handle = await deps.provisionSandbox(rec.sandboxId);
@@ -260,6 +266,7 @@ export function createBackgroundBroker(deps: BackgroundExecBrokerDeps): Backgrou
       if (!rec || rec.scopeId !== deps.scopeId || rec.kind !== "background") {
         throw new Error("no such background job");
       }
+      await assertSteerable(rec);
       if (rec.sandboxId && rec.sandboxId !== handle.resourceId) {
         if (!deps.provisionSandbox) throw new Error("background job sandbox is unavailable");
         handle = await deps.provisionSandbox(rec.sandboxId);

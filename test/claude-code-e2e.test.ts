@@ -5,6 +5,7 @@ import { buildApp } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 import { historyThenAnswer, installFakeClaudeCode, type FakeRequest } from "./support/fake-claude-code.ts";
 import { CLAUDE_CODE_TEST_MODEL as MODEL_ID } from "./support/claude-code-session.ts";
+import { personalScope } from "../src/types.ts";
 
 const COMPANY_TOKEN = "sk-ant-oat01-company-claude-code-e2e";
 
@@ -85,7 +86,7 @@ test("under the strict posture a Claude Code tool call pauses for QM approval an
   const built = buildApp(testConfig({ anthropicApiKey: COMPANY_TOKEN, modelId: MODEL_ID }), {
     agent: undefined,
   });
-  await built.config.setSecurityPosture("personal:U1", "strict");
+  await built.config.setSecurityPosture(personalScope("U1"), "strict");
   const first = await turn(built, "claude-code-approval-e2e");
   built.runtime.start();
   try {

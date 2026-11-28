@@ -4,6 +4,7 @@ import { cronScheduleDetail, cronScheduleSummary } from "../cron-format.ts";
 import { bareCard, card, denseList as dense, empty, pageHeader, type Header } from "./shared.ts";
 import { VIEW_TITLE, type AdminPage } from "./sections.ts";
 import { load, orgWide, plural, scopeName, scopeRows, scopeSelect, when } from "./activity.ts";
+import { errChain } from "../../../chassis/src/errors.ts";
 
 type Row = Record<string, any>;
 const queries = new Map<string, string>();
@@ -39,7 +40,7 @@ export async function mount(page: AdminPage) {
   const data = await load(page, scoped(page, page.view), id ? { back: back(page) } : header);
   if (!data) return;
   if (id) return cronDetail(page, data.crons || [], id);
-  (({ files, deployments, crons }) as Record<string, typeof files>)[page.view]!(page, data, header);
+  (({ files, apps, crons }) as Record<string, typeof files>)[page.view]!(page, data, header);
 }
 
 const back = (page: AdminPage, view = page.view, params: Row = { scope: page.scope }) => ({
@@ -121,7 +122,7 @@ async function upload(page: AdminPage, e: Event, status: Row, paint: () => void)
     return void (await mount(page));
   } catch (error) {
     const done = uploaded ? `Uploaded ${uploaded} of ${picked.length} before failure. ` : "";
-    Object.assign(status, { text: done + (error as Error).message, tone: "err" });
+    Object.assign(status, { text: done + errChain(error), tone: "err" });
   }
   input.value = "";
   paint();
@@ -141,9 +142,9 @@ async function download(page: AdminPage, f: Row) {
   a.remove();
 }
 
-function deployments(page: AdminPage, data: Row, header: Header) {
+function apps(page: AdminPage, data: Row, header: Header) {
   const latest = (r: Row) => r.lastAccessAt || r.createdAt || 0;
-  const all = [...(data.deployments || [])].sort(newest(latest));
+  const all = [...(data.apps || [])].sort(newest(latest));
   const row = (r: Row) => ({
     name: r.name || r.id,
     preview: dot(

@@ -1,10 +1,13 @@
 import "./support/auto-fake-sprites.ts";
-import { describe, it, before, after } from "node:test";
+import { describe, it, before, after, test } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
-import { type BuiltApp } from "../src/wiring.ts";
-import { buildApp } from "./support/build-app.ts";
+import { type Core } from "../src/wiring.ts";
+import { createMockAgent } from "./support/mock-agent.ts";
+import type { ToolContext } from "../src/tools/primitives.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { createServer } from "../src/api/server.ts";
 import { scopeId, type TurnRequest } from "../src/types.ts";
 import { startSession } from "../src/api/start-session.ts";
@@ -13,6 +16,9 @@ import { testConfig } from "./support/test-config.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 import { testDatabaseUrl } from "./support/test-database.ts";
 import type { Item } from "../src/sessions/items.ts";
+import { freePort } from "../scripts/dev/lib/proc.ts";
+
+const asU1 = { actorId: "U1" };
 
 const SECRET = "agent-conversations-secret".repeat(2);
 
@@ -23,13 +29,20 @@ function dm(externalId: string, text: string, thread: string): TurnRequest {
 describe("agent conversations self-API", async () => {
   let server: Server;
   let base: string;
-  let built: BuiltApp;
+  let built: Core;
   let mineId: string;
   let theirsId: string;
 
-  const capFor = (actorId: string, scope = scopeId("personal", actorId), live = true) =>
+  const capFor = (actorId: string, scope = scopeId("personal", actorId), personAuthority = true) =>
     mintCapabilityToken(
-      { actorId, scopeId: scope, aud: CONTROL_PLANE_AUD, exp: Date.now() + CAPABILITY_TTL_MS, liveActor: live },
+      {
+        actorId,
+        scopeId: scope,
+        audienceScopeId: scope,
+        aud: CONTROL_PLANE_AUD,
+        exp: Date.now() + CAPABILITY_TTL_MS,
+        personAuthority,
+      },
       SECRET,
     );
 
@@ -45,12 +58,10 @@ describe("agent conversations self-API", async () => {
   before(async () => {
     built = buildApp(testConfig({ signingSecret: SECRET }));
     server = createServer(built.app, {
+      ...testCore(built),
       replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
       portalUrl: "https://portal.example/",
-      sessions: built.sessions,
-      memory: built.memory,
-      config: built.config,
     });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -63,11 +74,11 @@ describe("agent conversations self-API", async () => {
   });
 
   it("web conversations go unread on an agent reply until read; other threads never do", async () => {
-    const unread = async (id: string) => (await built.app.listSessions("U1")).find((s) => s.id === id)?.unread === true;
+    const unread = async (id: string) => (await built.app.listSessions(asU1)).find((s) => s.id === id)?.unread === true;
     assert.equal(await unread(mineId), true);
-    await built.app.updateSession(mineId, "U1", { readAt: Date.now() });
+    await built.app.updateSession(mineId, asU1, { readAt: Date.now() });
     assert.equal(await unread(mineId), false);
-    await built.app.updateSession(mineId, "U1", { readAt: 0 });
+    await built.app.updateSession(mineId, asU1, { readAt: 0 });
     assert.equal(await unread(mineId), true);
     const slackId = (await built.app.turn(dm("U1", "from slack", "dm:D1")))!.sessionId!;
     assert.equal(await unread(slackId), false);
@@ -87,7 +98,7 @@ describe("agent conversations self-API", async () => {
     assert.equal(run?.request.surface, "web");
     const entries = await built.sessions.getItems(out.session.id);
     assert.ok(!entries.some((e) => e.text?.includes("plan the launch")));
-    const listed = await built.app.listSessions("U1");
+    const listed = await built.app.listSessions(asU1);
     assert.ok(listed.some((s) => s.id === out.session.id));
   });
 
@@ -161,7 +172,7 @@ describe("agent conversations self-API", async () => {
           ? { status: "refused", reason: "project membership changed" }
           : built.app.turn(req),
     };
-    const ids = async () => (await built.app.listSessions("U1")).map((s) => s.id).sort();
+    const ids = async () => (await built.app.listSessions(asU1)).map((s) => s.id).sort();
     const before = await ids();
     assert.deepEqual(
       await startSession(raced, built.sessions, "U1", { scopeId: scopeId("personal", "U1"), text: "refused" }),
@@ -217,7 +228,7 @@ describe("agent conversations self-API", async () => {
   it("archiving is per-participant view state, not visible to the other viewer's list semantics", async () => {
     const token = await capFor("U1");
     await post(`/v1/conversations/${mineId}`, { archived: true }, token);
-    const other = await built.app.listSessions("U2");
+    const other = await built.app.listSessions({ actorId: "U2" });
     assert.ok(!other.some((s) => s.id === mineId && s.archived), "U1's archive never marks U2's view");
     await post(`/v1/conversations/${mineId}`, { archived: false }, token);
   });
@@ -259,7 +270,7 @@ describe("agent conversations self-API", async () => {
     assert.notEqual(out.session.id, mineId);
     const entries = await built.sessions.getItems(out.session.id);
     assert.ok(entries.some((e) => e.text?.includes("plan the launch")));
-    assert.ok((await built.app.listSessions("U1")).some((s) => s.id === out.session.id));
+    assert.ok((await built.app.listSessions(asU1)).some((s) => s.id === out.session.id));
   });
 
   it("refuses to color a conversation the actor can't see", async () => {
@@ -304,4 +315,81 @@ describe("agent conversations self-API", async () => {
     assert.equal(conversation.title, "Launch plan");
     assert.equal(conversation.pinned, true);
   });
+
+  it("inspects own fire sessions from a DM, not from shared rooms or for other users", async () => {
+    for (const [surface, threadRef, expectedParticipants] of [
+      ["cron", "cron:c1:1", 1],
+      ["monitor", "monitor:m1:1", 0],
+    ] as const) {
+      const fireId = (
+        await built.app.turn({
+          surface,
+          actor: { externalId: "U1" },
+          conversation: { kind: "dm", threadRef },
+          text: "run digest",
+          origin: { kind: "automation" },
+        })
+      ).sessionId!;
+      assert.equal((await built.sessions.participantsOf(fireId)).length, expectedParticipants);
+      const own = await get(`/v1/conversations/${fireId}`, await capFor("U1"));
+      assert.equal(own.status, 200);
+      const body = (await own.json()) as { items: Item[] };
+      assert.ok(body.items.some((i) => i.kind === "AgentMessage"));
+      assert.equal((await get(`/v1/conversations/${fireId}`, await capFor("U2"))).status, 404);
+      assert.equal(
+        (await get(`/v1/conversations/${fireId}`, await capFor("U1", scopeId("channel", "C1")))).status,
+        404,
+      );
+    }
+  });
+});
+
+test("bot work in a person's name sees only conversations bot work ran in; the person still sees all of theirs", async (t) => {
+  const port = await freePort();
+  const config = testConfig({ signingSecret: SECRET, apiBaseUrl: `http://127.0.0.1:${port}` });
+  const mock = createMockAgent();
+  const turnTools = new Map<string, ToolContext>();
+  const built = buildApp(config, {
+    agent: { ...mock, runTurn: (turn) => (turnTools.set(turn.session.threadRef, turn.tools), mock.runTurn(turn)) },
+  });
+  const server = createServer(built.app, built).listen(port, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const web = async (thread: string, text: string, botActor?: true) =>
+    (await built.app.turn({ ...dm("U1", text, thread), surface: "web", ...(botActor ? { botActor } : {}) })).sessionId!;
+  await web("web:U1:bot", "plan the deploy");
+  const person = turnTools.get("web:U1:bot")!;
+  const own = await web("web:U1:bot", "summarize the deploy", true);
+  const diary = await web("web:U1:diary", "ALICE-DIARY private notes about the deploy");
+  await web("web:U1:person", "summarize the deploy");
+  const opened = await person.sessionSyscalls!.open({ task: "check the deploy" });
+  assert.ok(opened.ok);
+  const ids = (value: unknown) => [own, diary].filter((id) => JSON.stringify(value).includes(id));
+  const sees = async ({ selfApi, sessionSyscalls: tool }: ToolContext) => ({
+    list: ids((await selfApi!("GET", "/v1/conversations")).body),
+    read: (await selfApi!("GET", `/v1/conversations/${diary}`)).status === 200,
+    search: ids((await selfApi!("POST", "/v1/search", { query: "deploy" })).body),
+    toolList: ids(await tool!.list!()),
+    toolRead: (await tool!.read({ target: diary, peer: true })).ok,
+    children: JSON.stringify(await tool!.read({})).includes(opened.sessionId),
+    toolSearch: ids(await tool!.search!({ query: "deploy" })),
+  });
+  const seen = (shown: string[]) => {
+    const read = shown.includes(diary);
+    return { list: shown, read, search: shown, toolList: shown, toolRead: read, children: read, toolSearch: shown };
+  };
+  const bot = turnTools.get("web:U1:bot")!;
+  assert.deepEqual(await sees(bot), seen([own]));
+  assert.deepEqual(await sees(person), seen([own, diary]));
+  const tool = bot.sessionSyscalls!;
+  assert.deepEqual(await tool.write({ target: diary, text: "hello" }), await tool.read({ target: diary }));
+  const limited = { query: "deploy", limit: 1 };
+  const found = [(await bot.selfApi!("POST", "/v1/search", limited)).body, await tool.search!(limited)];
+  assert.deepEqual(found.map(ids), [[own], [own]]);
+  await web("web:U1:bot", "take it from here");
+  const persona = await bot.selfApi!("PUT", `/v1/sessions/${own}/persona`, { personaId: null });
+  assert.deepEqual(
+    [persona.status, persona.body],
+    [403, { error: "forbidden", message: "this conversation is no longer accessible" }],
+  );
 });

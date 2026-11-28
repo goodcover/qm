@@ -2,8 +2,9 @@ import { createHmac } from "node:crypto";
 import { isGatewayModelId } from "./gateway-models.ts";
 import { currentModelRequestContext } from "./request-context.ts";
 import { attestableActor } from "../directory/person.ts";
-import { tenantSettings } from "../tenants/settings.ts";
+import { loadedTenantSettings } from "../tenants/settings.ts";
 import { trimTrailingSlashes } from "../util/text.ts";
+import { parseScopeId } from "../types.ts";
 
 export const MODEL_PROVIDERS = ["anthropic", "openai", "openrouter"] as const;
 export const CODEX_SUBSCRIPTION_PROVIDER = "openai-codex";
@@ -119,12 +120,16 @@ export function gatewayActorId(actorId: string, key: string): string {
 }
 
 function gatewayScopeId(scopeId: string | undefined, key: string | undefined): string | undefined {
-  if (!scopeId?.startsWith("personal:")) return scopeId;
-  return key ? `personal:${gatewayActorId(scopeId.slice("personal:".length), key)}` : undefined;
+  const { kind, ref } = parseScopeId(scopeId ?? "");
+  if (kind !== "personal") return scopeId;
+  return key ? `personal:${gatewayActorId(ref, key)}` : undefined;
 }
 
 export function gatewayKey(config: Pick<ModelGatewayTransportConfig, "apiKey">): string {
-  return tenantSettings().modelGatewayKey ?? config.apiKey;
+  const settings = loadedTenantSettings();
+  if (settings?.modelGatewayKey) return settings.modelGatewayKey;
+  if (settings?.deploymentModelKey === false) throw new Error("this workspace has no model gateway key of its own");
+  return config.apiKey;
 }
 
 export function modelGatewayHeaders(

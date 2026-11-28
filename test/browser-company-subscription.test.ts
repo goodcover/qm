@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { rm } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
-import { serverDeps } from "../src/wiring.ts";
 import { buildApp } from "./support/build-app.ts";
 import { createServer } from "../src/api/server.ts";
 import { mintCapabilityToken, BROWSER_MODEL_AUD } from "../src/auth/capability-token.ts";
 import { hashId } from "../src/util/crypto.ts";
+import { personalScope } from "../src/types.ts";
 import { testConfig, TEST_CAPABILITY_SECRET } from "./support/test-config.ts";
 
 const ownerId = "company-owner";
@@ -25,7 +25,7 @@ for (const gateway of [false, true]) {
       signingSecret: "synthetic-browser-signing-key-0123456789",
     });
     const built = buildApp(config);
-    await built.config.setRuntimeSelection("personal:U1", { modelId: model });
+    await built.config.setRuntimeSelection(personalScope("U1"), { modelId: model });
     await built.keychain!.save({
       ownerId,
       service,
@@ -42,7 +42,7 @@ for (const gateway of [false, true]) {
       ],
     });
     const server = createServer(built.app, {
-      ...serverDeps(config, built),
+      ...built,
       ...(gateway
         ? {
             modelGatewayTransport: {
@@ -63,7 +63,7 @@ for (const gateway of [false, true]) {
     const token = await mintCapabilityToken(
       {
         actorId: "U1",
-        scopeId: "personal:U1",
+        scopeId: personalScope("U1"),
         browserModel: model,
         browserAccount: "company",
         aud: BROWSER_MODEL_AUD,

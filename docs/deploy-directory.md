@@ -72,7 +72,7 @@ A chunk whose score is at or above its threshold resolves to Strict, and any Str
 
 `secretEnv.core.SPEND_EXPORT_TOKEN` (at least 32 characters, without surrounding whitespace, and distinct from every other environment value) turns on `GET /v1/spend/export?from=YYYY-MM-DD&to=YYYY-MM-DD` for an external spend or chargeback system. Requests send `Authorization: Bearer <token>`; the window is whole UTC days, half-open, and at most 93 days long. The response carries `scopeId`, the `window`, `asOf` when the report is served from saved daily totals, `rows` at the Spend page's ledger grain — one per UTC day, scope, source, cron and model — each with `scopeId`, `kind`, `principalId` (people only, after identity links), `displayName`, `source` (`live`, or the background kind: `cron`, `loop`, `swarm`, `webhook` or `monitor`), `cronId` (the cron that ran it, including its subagents' calls, else `null`), `calls`, `costUsd` and the four token counts, and `crons`: each billed cron's `id`, `title`, `owner`, `ownerScopeId`, `schedule`, `enabled` and `archived`, without its task. A deleted cron keeps its `cronId` on rows but has no `crons` entry. `costUsd` is the same estimate the admin Spend page shows, not a provider bill. Without the secret the route answers 404, and every export is audited as `spend.export`. Callers may use the public URL; the front door forwards this route to core.
 
-The same token turns on `GET /v1/deployments/export?principalId=<id>`, so an external directory can show a person the apps they can open. It answers with the `principalId` it checked and `deployments`: the apps on that person's Apps page that are not archived (their own, and those shared with them, with a channel, team or group they belong to, or with the org), with `id`, `name` and `displayName` when set, `url` (or `null`), `createdBy`, `owned` (the app lives in the person's personal scope; otherwise it reaches them through a share, even if they created it), the person's `permission` (`read` or `write`), and `updatedAt`, `lastAccessAt` (anyone's last open) and `viewedAt` (this person's last signed-in page load) in epoch milliseconds when known. Opening an app still goes through the app's own access check. Every request is audited as `deployment.export` with the person as its resource, and the front door forwards this route to core too.
+The same token turns on `GET /v1/apps/export?principalId=<id>`, so an external directory can show a person the apps they can open. It answers with the `principalId` it checked and `apps`: the apps on that person's Apps page that are not archived (their own, and those shared with them, with a channel, team or group they belong to, or with the org), with `id`, `name` and `displayName` when set, `url` (or `null`), `createdBy`, `owned` (the app lives in the person's personal scope; otherwise it reaches them through a share, even if they created it), the person's `permission` (`read` or `write`), and `updatedAt`, `lastAccessAt` (anyone's last open) and `viewedAt` (this person's last signed-in page load) in epoch milliseconds when known. Opening an app still goes through the app's own access check. Every request is audited as `app.export` with the person as its resource, and the front door forwards this route to core too.
 
 ## Secrets
 
@@ -102,7 +102,7 @@ Deployment-specific safety belongs here too. For example, an ambiently authentic
 
 ## Delivery and pins
 
-When `sandbox/` exists, every `up` sends its descriptors and complete text skill trees to source-authenticated `PUT /v1/deployment-layer`. Without `sandbox/`, `up` skips layer sync and leaves the deployed layer unchanged. Core validates submitted bundles again, stores them in Postgres table `deployment_layer`, versions them by a canonical SHA-256 content hash, records an audit event, hydrates them before serving, and returns the restorable bundle with its metadata and resolved runtime state from source-authenticated `GET /v1/deployment-layer`. Removed layer-owned skills are archived. Filesystem `DEPLOYMENT_LAYER` remains a bootstrap input for local and recovery use.
+When `sandbox/` exists, every `up` sends its descriptors and complete text skill trees to source-authenticated `PUT /v1/deployment-layer`. Without `sandbox/`, `up` skips layer sync and leaves the deployed layer unchanged. Core validates submitted bundles again, stores them in Postgres table `deployment_layer`, versions them by a canonical SHA-256 content hash, records an audit event, loads them into the deployment's shared skill catalog before serving and on every core when they change, and returns the restorable bundle with its metadata and resolved runtime state from source-authenticated `GET /v1/deployment-layer`. Every tenant reads layer-owned skills from that catalog, so a removed skill disappears everywhere at once; a tenant keeps its own rows only for skills it edited or archived. Filesystem `DEPLOYMENT_LAYER` remains a bootstrap input for local and recovery use.
 
 The sandbox handoff is a layer content hash. Sprites boxes boot the platform's stock image; the layer's tool descriptors and skills arrive through the deployment-layer sync. AWS with `sandbox.backend: "aws"` (or no sandbox block) uses `infra build-image` to package the guest agent as a Lambda MicroVM image and records its immutable image version and execution role. Service task definitions use immutable pins, not mutable tags.
 
@@ -168,13 +168,19 @@ same `credential`, `url`, `method`, `headers`, and string `body` fields the agen
 credential broker accepts. Keep the token on the server; it authorizes calls as the
 immutable publisher, not the person viewing the app.
 
-Every enabled broker-delivery credential is available to published apps by default; an
-administrator switches a credential off for apps without affecting agent turns. The
-token is long-lived and names the app, so the broker refuses a credential whose switch
-was flipped after the app shipped and the audit row records which app called. Disabling
-the credential revokes access on the next call. The token is minted at deploy time from
-the credentials switched on at that moment, so a credential added later reaches an app
-on its next deploy.
+An app may borrow an enabled broker-delivery credential that is granted to its whole
+audience: the publisher, the app's home, the channel or team it was created in (whose
+writers can push new code to it), and everyone it is shared with. A credential granted
+org-wide qualifies for every app. A narrower grant qualifies only when one grantee covers
+that whole audience: the grantee is the home, creation scope or share itself, or a team
+every shared person belongs to. A public app borrows only org-wide credentials. An administrator
+switches a credential off for apps without affecting agent turns. The token is long-lived
+and names the app, so on every call the broker refuses a credential whose switch was
+flipped after the app shipped, or whose grant no longer covers the app because it was
+shared further, made public or moved, and the audit row records which app called.
+Disabling the credential revokes access on the next call. The token is minted at deploy
+time from the credentials the app qualifies for at that moment, so a credential granted
+later reaches an app on its next deploy.
 
 The destination host, HTTP methods, and paths remain constrained by the credential
 record. If its injection configuration enables actor attestation, the broker sets
@@ -186,12 +192,19 @@ The destination receives the configured credential, never the deployment token.
 A publisher can let their app call any of their connected apps (mail, calendar, chat,
 files, and so on) as them, the same way apps use org credentials through the broker.
 Nothing is lent by default. The publisher opts in per app and per connected-app host with
-`POST /v1/deployments/:id/connectors` and `{"connectors": ["<host>", ...]}`; `[]`
-withdraws. Only the publisher may call it, from a live turn or a signed-in session. Public
+`POST /v1/apps/:id/connectors` and `{"connectors": ["<host>", ...]}`; `[]`
+withdraws. Only the publisher may call it; an agent's call raises an approval card to them, and
+sharing the app (`POST /v1/shares/deploy/:id`, or `POST /v1/share` for a deploy) takes the
+same: an app's sharees reach the connectors it borrows. Public
 apps cannot borrow connectors, and an app that borrows them cannot be made public. When
 anyone other than the publisher publishes, pushes or rolls back a version, the loan is
-withdrawn before that version runs. The token comes from the publisher's personal
-connection, else their default, else their company one.
+withdrawn before that version runs. Moving the app out of the publisher's own library, to
+a teammate or a shared home, withdraws it as the app moves, and an app outside that library
+can't borrow again until it moves back; `[]` still withdraws. The broker checks the app's
+home on every call too, so a loan still recorded on an app outside that library is refused
+and the app lists no connectors. While the app borrows
+connectors, only the publisher can share it with anyone else. The token comes from the
+publisher's personal connection, else their default, else their company one.
 
 The app's server sends the broker `connector` (the host) instead of `credential`, with
 the same `url`, `method`, `headers` and `body`. The broker pins the URL to that exact host
@@ -218,6 +231,12 @@ and listener precedence, including native blue/green weighted routing. Update
 vendored Terraform with the `public_paths` service attribute and
 `public_path_services` routing before enabling this setting.
 
+Preflight rejects any other listener rule unless it carries the
+`qm:operator-managed` tag. Tag a rule only when you run the service behind it
+and keep it correct yourself; qm does not check what a tagged rule matches or
+where it sends traffic. Shared ALBs never skip rules. The deploy role needs
+`elasticloadbalancing:DescribeTags`.
+
 ### Sandbox egress proxy
 
 Add `"egress-proxy"` to `services` to deploy the sandbox egress proxy
@@ -233,7 +252,7 @@ services' private network, so it relays audit records through `apiUrl` (or
 `egress_proxy_hostname` output. On Fly it serves TLS on 443 at
 `<appPrefix>-egress-proxy.fly.dev`. Docker publishes the plain listener on a host
 port and leaves TLS to the operator. Then set `env.core.EGRESS_PROXY_URL` to
-`https://<proxy hostname>`; every sandbox provider that can force traffic through it does, except those listed in `env.core.EGRESS_PROXY_EXEMPT_BACKENDS` (DigitalOcean Managed Agents is never proxied, see [do-managed-agents.md](do-managed-agents.md)). Update vendored Terraform from the current scaffold
+`https://<proxy hostname>`; every sandbox provider that can force traffic through it does, except those listed in `env.core.EGRESS_PROXY_EXEMPT_BACKENDS`. Update vendored Terraform from the current scaffold
 before enabling it on AWS.
 
 ### Shared AWS foundations
@@ -249,7 +268,7 @@ An exact `--candidate` deployment consumes its digest-pinned images without chan
 When `securityScreen.mode` is not `off`, the classifier screens external content — inbound data, attachments and documents, shared skills, steering context, and external tool output — under every security posture. Posture only caps enforcement: Dangerous scopes observe, and Auto and Strict follow the deployment mode. Scope posture changes cannot turn screening off; they keep their own tool approvals and private-network policy.
 
 - `observe` classifies in the background and never delays a turn, quarantines, prompts, or adds untrusted-content markers. Each observation is bounded by `SECURITY_SCREEN_TIMEOUT_MS`, the same deadline enforce uses; there is no separate concurrency cap. Observed model screens are not charged to the user's budget.
-- `enforce` waits for the verdict. Flagged content is quarantined pending release approval. Outages, timeouts, and unscreenable content fail open with an untrusted-content marker and an audit record.
+- `enforce` waits for the verdict. Flagged content is quarantined pending release approval. Content too long for the screen to read does not pass through: a message waits for a once-only approval and then runs with the untrusted-content marker, and a file or document is withheld with a notice that says why. Human-owned background runs (crons, loops, webhooks, monitors, and credential resumes) surface their approval card to the owner via Slack DM (or generic chat when targeted there) and on the session's web page, while runs on a web or swarm thread keep their approval inline on that thread. Runs without a human approver — bot-authored triggers and scope-actor runs — fail closed instead. Loop triage is the exception for a long backlog: each fire screens and sorts as many items as fit, and later fires take the rest. Outages, timeouts, and other unscreenable content fail open with an untrusted-content marker and an audit record.
 
 Every classification writes one `security_screen.classify` audit record with status `allow`, `block`, `would_block`, or `error`. Its detail carries the hook, source labels, surface, origin, session, run and thread identifiers, request ID, attempt count, and any score, threshold, or outcome — enough to find the transcript behind a would-block. It never includes the screened text.
 

@@ -17,6 +17,7 @@ import { verifyCapabilityToken } from "../src/auth/capability-token.ts";
 import type { AddressInfo } from "node:net";
 import type { TurnRequest } from "../src/types.ts";
 import { isUserItem } from "../src/sessions/items.ts";
+import { personalScope } from "../src/types.ts";
 
 const screenedPayloads: string[] = [];
 let exerciseTurn: ((turn: AgentTurnInput) => Promise<void | { stopped: true }>) | undefined;
@@ -66,8 +67,8 @@ for (const kind of ["command", "security-screen"] as const) {
         : {}),
     };
     try {
-      const rootComputer = await built.sandboxResources.create("U1", "personal:U1", "sprites", "Root");
-      await built.sandboxResources.setDefault("U1", "personal:U1", rootComputer.id);
+      const rootComputer = await built.sandboxResources.create("U1", personalScope("U1"), "sprites", "Root");
+      await built.sandboxResources.setDefault("U1", personalScope("U1"), rootComputer.id);
       await built.app.turn({
         ...request,
         text: "Initialize",
@@ -154,7 +155,7 @@ test("wired swarm outbox drives the real orchestrator, durable runs, and authent
     for (const run of completed) {
       assert.equal(run.status, "done", JSON.stringify(run.result));
       assert.equal(run.result?.status, "ok", JSON.stringify(run.result));
-      const view = await built.app.getSessionForViewer(run.result!.sessionId!, "U1");
+      const view = await built.app.getSessionForViewer(run.result!.sessionId!, { actorId: "U1" });
       assert.ok(view);
       assert.equal(view.session.scopeId, root.scopeId);
       assert.equal(view.session.surface, "swarm");
@@ -162,7 +163,7 @@ test("wired swarm outbox drives the real orchestrator, durable runs, and authent
       const shown = JSON.stringify({ text: input?.text, ...input?.body });
       assert.match(shown, /Swarm human message/);
       assert.match(shown, /automation/);
-      assert.equal(await built.app.getSessionForViewer(view.session.id, "U2"), null);
+      assert.equal(await built.app.getSessionForViewer(view.session.id, { actorId: "U2" }), null);
       assert.equal(runResultDelivery(run), null);
       const requests = await built.sessions.listLlmRequests(view.session.id);
       assert.ok(JSON.stringify(requests).includes("Swarm session identity"));
@@ -216,8 +217,7 @@ test("HTTP root spawns three peers and receives their replies using real orchest
     };
   };
   captureIssuedTokens();
-  const { serverDeps } = await import("../src/wiring.ts");
-  let server = createServer(built.app, serverDeps(config, built));
+  let server = createServer(built.app, built);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   let base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   let rootId = "";
@@ -297,8 +297,8 @@ test("HTTP root spawns three peers and receives their replies using real orchest
     }
   };
   try {
-    const computer = await built.sandboxResources.create("U1", "personal:U1", "sprites", "HTTP test root");
-    await built.sandboxResources.setDefault("U1", "personal:U1", computer.id);
+    const computer = await built.sandboxResources.create("U1", personalScope("U1"), "sprites", "HTTP test root");
+    await built.sandboxResources.setDefault("U1", personalScope("U1"), computer.id);
     const body = JSON.stringify({
       surface: "web",
       actor: { externalId: "U1" },
@@ -319,7 +319,7 @@ test("HTTP root spawns three peers and receives their replies using real orchest
     await built.runtime.stop();
     built = buildApp(config);
     captureIssuedTokens();
-    server = createServer(built.app, serverDeps(config, built));
+    server = createServer(built.app, built);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     await built.app.swarms!.sweep();
@@ -342,10 +342,10 @@ test("HTTP root spawns three peers and receives their replies using real orchest
     assert.equal(childIds.size, 3);
     for (const childId of childIds) {
       assert.notEqual(childId, rootId);
-      assert.ok(await built.app.getSessionForViewer(childId, "U1"));
-      assert.equal(await built.app.getSessionForViewer(childId, "U2"), null);
+      assert.ok(await built.app.getSessionForViewer(childId, { actorId: "U1" }));
+      assert.equal(await built.app.getSessionForViewer(childId, { actorId: "U2" }), null);
     }
-    const view = await built.app.getSessionForViewer(rootId, "U1");
+    const view = await built.app.getSessionForViewer(rootId, { actorId: "U1" });
     assert.ok(JSON.stringify(view?.items).includes("http-worker-result"));
     built.app.swarms!.stop();
     const human = { kind: "human" as const, actorId: "U1", sessionId: rootId };
@@ -440,8 +440,8 @@ test("unbound request fields cannot claim verified swarm provenance", async () =
 
 test("a resolved command approval informs the model without changing its requested command", async () => {
   const built = buildApp(testConfig());
-  const sandbox = await built.sandboxResources.create("U1", "personal:U1", "sprites");
-  await built.sandboxResources.setDefault("U1", "personal:U1", sandbox.id);
+  const sandbox = await built.sandboxResources.create("U1", personalScope("U1"), "sprites");
+  await built.sandboxResources.setDefault("U1", personalScope("U1"), sandbox.id);
   const request: TurnRequest = {
     surface: "web",
     actor: { externalId: "U1" },
@@ -553,8 +553,8 @@ test("disabled swarms park queued notifications once without running the model o
 test("a goal assigned at spawn becomes the worker's session goal and its turn has no swarm deadline", async () => {
   const built = buildApp(testConfig({ modalSandbox: { tokenId: "test", tokenSecret: "test" } }));
   try {
-    const rootComputer = await built.sandboxResources.create("U1", "personal:U1", "sprites", "Root");
-    await built.sandboxResources.setDefault("U1", "personal:U1", rootComputer.id);
+    const rootComputer = await built.sandboxResources.create("U1", personalScope("U1"), "sprites", "Root");
+    await built.sandboxResources.setDefault("U1", personalScope("U1"), rootComputer.id);
     const rootTurn = await built.app.turn({
       surface: "test",
       actor: { externalId: "U1" },
@@ -594,8 +594,8 @@ test("a goal assigned at spawn becomes the worker's session goal and its turn ha
 test("a worker with an open goal answers messages as a goal turn without the swarm turnMs deadline", async () => {
   const built = buildApp(testConfig({ modalSandbox: { tokenId: "test", tokenSecret: "test" } }));
   try {
-    const rootComputer = await built.sandboxResources.create("U1", "personal:U1", "sprites", "Root");
-    await built.sandboxResources.setDefault("U1", "personal:U1", rootComputer.id);
+    const rootComputer = await built.sandboxResources.create("U1", personalScope("U1"), "sprites", "Root");
+    await built.sandboxResources.setDefault("U1", personalScope("U1"), rootComputer.id);
     const rootTurn = await built.app.turn({
       surface: "test",
       actor: { externalId: "U1" },
@@ -638,8 +638,8 @@ test("a worker with an open goal answers messages as a goal turn without the swa
 test("a worker's wake:false reply waits in the root's mailbox and reaches the root's next human turn once", async () => {
   const built = buildApp(testConfig({ modalSandbox: { tokenId: "test", tokenSecret: "test" } }));
   try {
-    const rootComputer = await built.sandboxResources.create("U1", "personal:U1", "sprites", "Root");
-    await built.sandboxResources.setDefault("U1", "personal:U1", rootComputer.id);
+    const rootComputer = await built.sandboxResources.create("U1", personalScope("U1"), "sprites", "Root");
+    await built.sandboxResources.setDefault("U1", personalScope("U1"), rootComputer.id);
     const human = (text: string) =>
       built.app.turn({
         surface: "test",

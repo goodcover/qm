@@ -10,16 +10,32 @@ import {
 import { LRUCache } from "lru-cache";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { onTenantLoad, perTenant } from "../tenants/cache.ts";
-import { createMcpClient, mcpResultText, type McpAuth, type McpClient, type McpListing } from "./mcp-client.ts";
+import {
+  McpCallError,
+  createMcpClient,
+  isDeterministicDiscoveryError,
+  mcpResultText,
+  toolListings,
+  type McpRemoteTool,
+  type ToolListings,
+  type McpAuth,
+  type McpClient,
+  type McpListing,
+} from "./mcp-client.ts";
 import type { McpServer, McpServerStore } from "./mcp-server-store.ts";
 import { hostMatches, normalizeHost } from "../resolution/egress-policy.ts";
-import { attestsInAudience, attestedPerson, OutsideAudience } from "../directory/person.ts";
+import { connectorApps, type ConnectorApp } from "./connector-apps.ts";
+import {
+  attestsInAudience,
+  attestedPerson,
+  attestedActorHeaders,
+  OutsideAudience,
+  type AttestingTurn,
+} from "../directory/person.ts";
 import type { AddressFetch } from "../util/network.ts";
 import type { ScopeId } from "../types.ts";
 
 const REFRESH_INTERVAL_MS = 5 * 60_000;
-const CATALOG_TTL_MS = 60_000;
-const CATALOG_CACHE_MAX = 1_000;
 const CATALOG_SEARCH_LIMIT = 50;
 const CATALOG_OPERATIONS = ["search", "describe", "invoke"];
 const DROPPED_OPTIONAL_PARAMS = ["intent", "locale"];
@@ -54,6 +70,24 @@ export function mcpOAuthHostConflict(server: Pick<McpServer, "id" | "credentialH
     Object.values(PROVIDERS).some((provider) => provider.hosts.some(overlaps)) ||
     servers.some((other) => other.id !== server.id && !!other.credentialHost && overlaps(other.credentialHost))
   );
+}
+
+export function connectorTool(
+  server: Pick<McpServer, "id" | "name" | "readOnly" | "approval">,
+  about: string | undefined,
+  tool: McpRemoteTool,
+): McpToolDescriptor {
+  return {
+    name: `${server.id}_${tool.name}`.replace(/[^a-zA-Z0-9_-]/g, "_"),
+    serverId: server.id,
+    serverName: server.name,
+    ...(about ? { serverAbout: about } : {}),
+    remoteName: tool.name,
+    description: tool.description || `${tool.name} on ${server.name}`,
+    inputSchema: modelInputSchema(tool.inputSchema),
+    readOnly: server.readOnly || tool.annotations?.readOnlyHint === true,
+    needsApproval: mcpToolNeedsApproval(server, tool.annotations),
+  };
 }
 
 export function mcpPublicOAuthClients(servers: McpServer[]): PublicOAuthClient[] {
@@ -93,34 +127,50 @@ export interface McpToolDescriptor {
   needsApproval: boolean;
   signIn?: true;
   catalog?: true;
+  brain?: true;
+}
+
+interface McpAppConnection extends ConnectorApp {
+  connected: boolean;
 }
 
 export interface McpToolService {
   toolDefs(): Promise<McpToolDescriptor[]>;
-  toolDefsFor(principalId?: string, audienceScopeId?: ScopeId, actAsActor?: boolean): Promise<McpToolDescriptor[]>;
+  toolDefsFor(principalId?: string, audienceScopeId?: ScopeId, turn?: AttestingTurn): Promise<McpToolDescriptor[]>;
   call(
     name: string,
     args: Record<string, unknown>,
     principalId?: string,
     approval?: string,
     audienceScopeId?: ScopeId,
-    actAsActor?: boolean,
+    turn?: AttestingTurn,
   ): Promise<string>;
   needsApproval(
     name: string,
     args: Record<string, unknown>,
     principalId?: string,
     audienceScopeId?: ScopeId,
-    actAsActor?: boolean,
+    turn?: AttestingTurn,
   ): Promise<boolean>;
   refresh(): Promise<void>;
   probe(server: McpServer, principalId?: string): Promise<McpListing>;
+  appConnections(principalId: string, servers: McpServer[]): Promise<McpAppConnection[]>;
   close(): void;
 }
 
 class SignInRequired extends Error {}
 
 type RemoteTool = NonNullable<McpServer["tools"]>[number];
+type SharedListing = { listing?: McpListing; error?: unknown };
+
+function shared(server: McpServer): boolean {
+  return !server.catalog && server.auth === "none" && !server.attestActor;
+}
+
+function unique(tools: McpToolDescriptor[]): McpToolDescriptor[] {
+  const seen = new Set<string>();
+  return tools.filter((t) => (seen.has(t.name) ? false : (seen.add(t.name), true)));
+}
 
 function catalogDescriptor(server: McpServer): McpToolDescriptor {
   return {
@@ -164,20 +214,31 @@ function callResource(def: McpToolDescriptor, args: Record<string, unknown>): st
   return `${def.serverId}/${typeof args.tool === "string" ? args.tool : String(args.operation)}`;
 }
 
+function servesTurn(
+  server: McpServer,
+  principalId?: string,
+  audienceScopeId?: ScopeId,
+  turn: AttestingTurn = {},
+): boolean {
+  if (server.attestActor) return attestsInAudience(server.attestAudience, principalId, audienceScopeId, turn);
+  return turn.botActor !== true || server.credentialScope !== "per-user";
+}
+
 function refuseOutsideAudience(
   server: McpServer,
   principalId: string | undefined,
   audienceScopeId: ScopeId | undefined,
-  actAsActor: boolean | undefined,
+  turn: AttestingTurn | undefined,
 ): void {
-  if (server.attestActor && !attestsInAudience(server.attestAudience, principalId, audienceScopeId, actAsActor))
-    throw new OutsideAudience(`MCP server ${server.id}`);
+  if (servesTurn(server, principalId, audienceScopeId, turn)) return;
+  if (server.attestActor) throw new OutsideAudience(`MCP server ${server.id}`);
+  throw new Error(`MCP server ${server.id} acts as the person, so a Slack bot's turn cannot use it`);
 }
 
 function headersFor(server: McpServer, principalId: string | undefined, approval?: string): Record<string, string> {
   if (!server.attestActor || server.credentialScope === "per-user") return {};
   const actor = attestedPerson(principalId, `MCP server ${server.id}`);
-  return { "x-qm-actor": actor, ...(approval ? { "x-qm-approval": approval } : {}) };
+  return { ...attestedActorHeaders(actor), ...(approval ? { "x-qm-approval": approval } : {}) };
 }
 
 function catalogSearch(server: McpServer, tools: RemoteTool[], query: string): string {
@@ -196,7 +257,7 @@ function catalogSearch(server: McpServer, tools: RemoteTool[], query: string): s
   return lines.join("\n");
 }
 
-function authOf(server: McpServer): McpAuth {
+export function mcpServerAuth(server: McpServer): McpAuth {
   if (server.auth === "bearer") return { mode: "bearer", token: server.bearerToken ?? "" };
   if (server.auth === "client-credentials")
     return { mode: "client-credentials", clientId: server.clientId ?? "", clientSecret: server.clientSecret ?? "" };
@@ -210,24 +271,41 @@ export function createMcpToolService(opts: {
   now?: () => number;
   refreshIntervalMs?: number;
   signInUrl?: (serverId: string) => string;
+  organizationBearer?: () => Promise<string | undefined>;
   fetch?: AddressFetch;
 }): McpToolService {
   const now = opts.now ?? (() => Date.now());
   const refreshIntervalMs = opts.refreshIntervalMs ?? REFRESH_INTERVAL_MS;
+  const sharedListings = new LRUCache<string, SharedListing, McpServer>({
+    ttl: refreshIntervalMs,
+    ttlAutopurge: true,
+    ttlResolution: 0,
+    ignoreFetchAbort: true,
+    allowStaleOnFetchAbort: true,
+    perf: { now },
+    fetchMethod: async (_url, _stale, { context }) => {
+      try {
+        return { listing: await (await clientFor(context)).listTools({}) };
+      } catch (error) {
+        return { error };
+      }
+    },
+  });
   const tenantState = perTenant<{
-    clients: Map<string, { client: McpClient; server: McpServer }>;
+    clients: Map<string, { client: McpClient; key: string }>;
     snapshot: McpToolDescriptor[];
     perUserServers: Map<string, McpServer>;
-    attestedServers: Map<string, McpServer>;
-    catalogs: LRUCache<string, Promise<RemoteTool[]>>;
+    servers: Map<string, McpServer>;
+    catalogs: ToolListings;
     loadedAt?: number;
+    version?: string;
     pending?: Promise<void>;
   }>(() => ({
     clients: new Map(),
     snapshot: [],
     perUserServers: new Map(),
-    attestedServers: new Map(),
-    catalogs: new LRUCache({ max: CATALOG_CACHE_MAX, ttl: CATALOG_TTL_MS }),
+    servers: new Map(),
+    catalogs: toolListings(),
   }));
 
   function signInMessage(server: McpServer): string {
@@ -249,17 +327,26 @@ export function createMcpToolService(opts: {
     });
   }
 
-  function clientFor(server: McpServer): McpClient {
+  async function serverAuth(server: McpServer): Promise<McpAuth> {
+    if (server.auth !== "organization") return mcpServerAuth(server);
+    const token = await opts.organizationBearer?.();
+    if (!token) throw new Error(`MCP server ${server.id} acts for this workspace's organization, and none is linked`);
+    return { mode: "bearer", token };
+  }
+
+  async function clientFor(server: McpServer): Promise<McpClient> {
     const { clients } = tenantState();
+    const auth = await serverAuth(server);
+    const key = JSON.stringify([server, auth]);
     const cached = clients.get(server.id);
-    if (cached && JSON.stringify(cached.server) === JSON.stringify(server)) return cached.client;
-    const client = createMcpClient({ url: server.url, auth: authOf(server), fetch: opts.fetch });
-    clients.set(server.id, { client, server });
+    if (cached?.key === key) return cached.client;
+    const client = createMcpClient({ url: server.url, auth, fetch: opts.fetch });
+    clients.set(server.id, { client, key });
     return client;
   }
 
-  async function tokenClient(server: McpServer, principalId?: string): Promise<McpClient> {
-    if (server.auth === "oauth-user" && mcpOAuthHostConflict(server, await opts.servers.list()))
+  async function tokenClient(server: McpServer, principalId?: string, allServers?: McpServer[]): Promise<McpClient> {
+    if (server.auth === "oauth-user" && mcpOAuthHostConflict(server, allServers ?? (await opts.servers.list())))
       throw new Error(`MCP server ${server.id} has a conflicting OAuth credential host`);
     if (!principalId || !server.credentialHost || !opts.userTokens) {
       throw new Error(`MCP server ${server.id} requires a connected user account`);
@@ -280,24 +367,31 @@ export function createMcpToolService(opts: {
     return server.auth === "oauth" ? tokenClient(server, server.oauthPrincipalId) : clientFor(server);
   }
 
-  async function callerClient(server: McpServer, principalId?: string): Promise<McpClient> {
-    if (server.auth === "oauth-user") return tokenClient(server, principalId);
+  async function callerClient(server: McpServer, principalId?: string, allServers?: McpServer[]): Promise<McpClient> {
+    if (server.auth === "oauth-user") return tokenClient(server, principalId, allServers);
     const scope = server.credentialScope ?? "shared";
     if (scope === "shared") return discoveryClient(server);
     if (scope !== "per-user") throw new Error("invalid MCP credential scope");
     return tokenClient(server, principalId);
   }
 
-  async function catalogTools(server: McpServer, principalId?: string): Promise<RemoteTool[]> {
+  async function catalogTools(
+    server: McpServer,
+    principalId?: string,
+    allServers?: McpServer[],
+  ): Promise<RemoteTool[]> {
     const { catalogs } = tenantState();
-    const client = await callerClient(server, principalId);
+    const client = await callerClient(server, principalId, allServers);
     const perPerson = server.attestActor || server.credentialScope === "per-user";
     const key = `${server.id}\0${server.updatedAt}\0${perPerson ? (principalId ?? "") : ""}`;
-    const cached = catalogs.get(key);
-    if (cached) return cached;
-    const listing = client.listTools({ headers: headersFor(server, principalId) }).then((listed) => listed.tools);
-    catalogs.set(key, listing);
-    return listing;
+    const listing = await catalogs.fetch(key, {
+      allowStale: false,
+      context: {
+        label: `mcp ${server.id}: tools/list`,
+        list: async () => (await client.listTools({ headers: headersFor(server, principalId) })).tools,
+      },
+    });
+    return listing ?? [];
   }
 
   async function catalogEntry(server: McpServer, principalId: string | undefined, name: unknown): Promise<RemoteTool> {
@@ -351,7 +445,31 @@ export function createMcpToolService(opts: {
     return run;
   }
 
-  async function serverTools(server: McpServer): Promise<McpToolDescriptor[]> {
+  async function listServer(server: McpServer): Promise<McpListing> {
+    if (!shared(server)) return (await discoveryClient(server)).listTools({ headers: headersFor(server, undefined) });
+    const entry = await sharedListings.fetch(server.url, { context: server });
+    if (!entry?.listing)
+      throw (
+        entry?.error ?? new McpCallError("the shared tool listing expired before the server answered", { unsent: true })
+      );
+    return entry.listing;
+  }
+
+  async function adoptShared(state: ReturnType<typeof tenantState>): Promise<void> {
+    for (const server of state.servers.values()) {
+      if (!shared(server) || state.snapshot.some((t) => t.serverId === server.id)) continue;
+      const entry = sharedListings.get(server.url);
+      if (entry?.listing?.tools.length)
+        state.snapshot = unique([...state.snapshot, ...(await serverTools(server, []))]);
+      else if (!entry?.listing && !isDeterministicDiscoveryError(entry?.error))
+        void sharedListings
+          .fetch(server.url, { forceRefresh: true, context: server })
+          .then((refreshed) => refreshed?.error && record("list", server.id, `error: ${errMessage(refreshed.error)}`))
+          .catch(reportFailureAs("mcp: list shared tools", undefined));
+    }
+  }
+
+  async function serverTools(server: McpServer, previous: McpToolDescriptor[]): Promise<McpToolDescriptor[]> {
     if (server.catalog) return [catalogDescriptor(server)];
     const next: McpToolDescriptor[] = [];
     try {
@@ -372,42 +490,36 @@ export function createMcpToolService(opts: {
         tools = server.tools ?? [];
         if (!tools.length) return next;
       } else {
-        const listing = await (await discoveryClient(server)).listTools({ headers: headersFor(server, undefined) });
+        const listing = await listServer(server);
         tools = listing.tools;
         about = listing.about ?? about;
       }
-      for (const tool of tools) {
-        next.push({
-          name: `${server.id}_${tool.name}`.replace(/[^a-zA-Z0-9_-]/g, "_"),
-          serverId: server.id,
-          serverName: server.name,
-          ...(about ? { serverAbout: about } : {}),
-          remoteName: tool.name,
-          description: tool.description || `${tool.name} on ${server.name}`,
-          inputSchema: modelInputSchema(tool.inputSchema),
-          readOnly: server.readOnly || tool.annotations?.readOnlyHint === true,
-          needsApproval: mcpToolNeedsApproval(server, tool.annotations),
-        });
-      }
+      for (const tool of tools) next.push(connectorTool(server, about, tool));
       record("list", server.id, `ok tools=${tools.length}`);
     } catch (e) {
       record("list", server.id, `error: ${errMessage(e)}`);
+      if (e instanceof McpCallError && !isDeterministicDiscoveryError(e)) {
+        const kept = previous.filter((t) => t.serverId === server.id);
+        if (kept.length) return kept;
+      }
     }
     return next;
   }
 
   async function load(state: ReturnType<typeof tenantState>): Promise<void> {
     state.catalogs.clear();
+    const version = await opts.servers.version();
     const all = await opts.servers.list();
     setPublicOAuthClients(mcpPublicOAuthClients(all));
     const conflicting = all.filter((s) => s.enabled && s.auth === "oauth-user" && mcpOAuthHostConflict(s, all));
     for (const s of conflicting) record("list", s.id, "error: conflicting OAuth credential host");
     const servers = all.filter((s) => s.enabled && !conflicting.includes(s));
-    const next = (await Promise.all(servers.map(serverTools))).flat();
-    const seen = new Set<string>();
-    state.snapshot = next.filter((t) => (seen.has(t.name) ? false : (seen.add(t.name), true)));
+    const previous = state.snapshot;
+    const next = await Promise.all(servers.map((s) => serverTools(s, previous)));
+    state.snapshot = unique(next.flat());
     state.perUserServers = new Map(servers.filter((s) => !s.catalog && s.auth === "oauth-user").map((s) => [s.id, s]));
-    state.attestedServers = new Map(servers.filter((s) => s.attestActor).map((s) => [s.id, s]));
+    state.servers = new Map(servers.map((s) => [s.id, s]));
+    state.version = version;
   }
 
   async function connected(server: McpServer, principalId: string | undefined): Promise<boolean> {
@@ -433,16 +545,23 @@ export function createMcpToolService(opts: {
     return state;
   }
 
+  async function upToDate(): Promise<ReturnType<typeof tenantState>> {
+    const state = await loaded();
+    if (closed) return state;
+    const version = await opts.servers.version().catch(reportFailureAs("mcp: tools version", state.version));
+    if (version !== state.version)
+      await (state.pending ?? refresh()).catch(reportFailureAs("mcp: refresh tools", undefined));
+    else await adoptShared(state);
+    return state;
+  }
+
   async function toolDefsFor(
     principalId?: string,
     audienceScopeId?: ScopeId,
-    actAsActor?: boolean,
+    turn?: AttestingTurn,
   ): Promise<McpToolDescriptor[]> {
-    const { snapshot, perUserServers: gated, attestedServers } = await loaded();
-    const current = snapshot.filter((t) => {
-      const attested = attestedServers.get(t.serverId);
-      return !attested || attestsInAudience(attested.attestAudience, principalId, audienceScopeId, actAsActor);
-    });
+    const { snapshot, perUserServers: gated, servers } = await upToDate();
+    const current = snapshot.filter((t) => servesTurn(servers.get(t.serverId)!, principalId, audienceScopeId, turn));
     if (!gated.size) return current;
     const withTools = new Set(current.filter((t) => gated.has(t.serverId) && !t.signIn).map((t) => t.serverId));
     const ready = new Set<string>();
@@ -468,28 +587,30 @@ export function createMcpToolService(opts: {
   return {
     toolDefs: async () => (await loaded()).snapshot,
     toolDefsFor,
-    async needsApproval(name, args, principalId, audienceScopeId, actAsActor) {
+    async needsApproval(name, args, principalId, audienceScopeId, turn) {
       const def = (await loaded()).snapshot.find((t) => t.name === name);
       if (!def) throw new Error(`unknown MCP tool: ${name}`);
       if (!def.catalog) return def.needsApproval;
-      if (args.operation !== "invoke") return false;
+      if (args.operation !== "invoke" || typeof args.tool !== "string") return false;
       try {
         const server = await opts.servers.get(def.serverId);
         if (!server || !server.enabled) throw new Error(`MCP server ${def.serverId} is not available`);
-        refuseOutsideAudience(server, principalId, audienceScopeId, actAsActor);
-        return mcpToolNeedsApproval(server, (await catalogEntry(server, principalId, args.tool)).annotations);
+        refuseOutsideAudience(server, principalId, audienceScopeId, turn);
+        const entry = (await catalogTools(server, principalId)).find((t) => t.name === args.tool);
+        return entry ? mcpToolNeedsApproval(server, entry.annotations) : false;
       } catch (e) {
+        if (e instanceof SignInRequired) return false;
         record("call", callResource(def, args), `approval check error: ${errMessage(e)}`, principalId);
         throw e;
       }
     },
-    async call(name, args, principalId, approval, audienceScopeId, actAsActor) {
+    async call(name, args, principalId, approval, audienceScopeId, turn) {
       const def = (await loaded()).snapshot.find((t) => t.name === name);
       if (!def) throw new Error(`unknown MCP tool: ${name}`);
       const server = await opts.servers.get(def.serverId);
       if (!server || !server.enabled) throw new Error(`MCP server ${def.serverId} is not available`);
       try {
-        refuseOutsideAudience(server, principalId, audienceScopeId, actAsActor);
+        refuseOutsideAudience(server, principalId, audienceScopeId, turn);
         if (def.catalog) return await callCatalog(server, args, principalId, approval);
         const client = await callerClient(server, principalId);
         if (def.signIn) {
@@ -517,10 +638,28 @@ export function createMcpToolService(opts: {
       const client =
         server.auth === "oauth"
           ? await tokenClient(server, server.oauthPrincipalId)
-          : createMcpClient({ url: server.url, auth: authOf(server), fetch: opts.fetch });
+          : createMcpClient({ url: server.url, auth: await serverAuth(server), fetch: opts.fetch });
       return client.listTools({
         headers: headersFor(server, principalId),
       });
+    },
+    async appConnections(principalId, servers) {
+      const perServer = await Promise.all(
+        servers.map(async (server) => {
+          const apps = connectorApps([server]);
+          if (!apps.length) return [];
+          let listed = new Set<string>();
+          try {
+            listed = new Set(
+              (await catalogTools(server, principalId, servers)).flatMap((tool) => tool.name.split(".", 1)),
+            );
+          } catch (e) {
+            record("list", server.id, `app status error: ${errMessage(e)}`, principalId);
+          }
+          return apps.map((app) => ({ ...app, connected: listed.has(app.toolkit) }));
+        }),
+      );
+      return perServer.flat();
     },
     close() {
       closed = true;

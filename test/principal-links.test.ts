@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
-import { type BuiltApp } from "../src/wiring.ts";
-import { buildApp } from "./support/build-app.ts";
+import { type Core } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { createServer, createInsecureTestServer } from "../src/api/server.ts";
 import { createPrincipalLinkService, PrincipalLinkError } from "../src/identity/principal-links.ts";
 import type { UserLink } from "../src/identity/user-store.ts";
@@ -247,7 +247,7 @@ describe("linked sign-ins across the HTTP surface", () => {
   const SECRET = "principal-links-source-secret".repeat(2);
   let server: Server;
   let base: string;
-  let built: BuiltApp;
+  let built: Core;
   let nonce = 0;
 
   const signed = (method: string, rawPath: string, body = "", headers: Record<string, string> = {}) => {
@@ -268,20 +268,14 @@ describe("linked sign-ins across the HTTP surface", () => {
 
   before(async () => {
     built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "principal-links-")), signingSecret: SECRET }));
-    await built.app.upsertDirectory([{ principalId: EMAIL, displayName: "Jordan", type: "internal", slackId: SLACK }]);
+    await built.app.upsertDirectory([
+      { principalId: EMAIL, displayName: "Jordan", type: "internal", slackId: SLACK },
+      { principalId: "U0LISTED", displayName: "Listed bot", type: "internal", isBot: true },
+    ]);
     server = createServer(built.app, {
+      ...testCore(built),
       replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
-      admin: built.admin,
-      auditLog: built.auditLog,
-      keychain: built.keychain,
-      secretDrops: built.secretDrops,
-      deliveries: built.deliveries,
-      runs: built.runs,
-      signals: built.signals,
-      identity: built.identity,
-      principalLinks: built.principalLinks,
-      directory: built.directory,
     });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -322,6 +316,15 @@ describe("linked sign-ins across the HTTP surface", () => {
     assert.equal(escalation.status, 400, "an admin sign-in cannot make a non-admin canonical principal an admin");
     assert.match(((await escalation.json()) as { message: string }).message, /admin grant/);
     assert.equal(adminStatusFromGrants(await built.admin.listGrants(tenant), "casey@acme.test").isAdmin, false);
+    await built.users.record({ id: "B0BOT", source: "turn", at: 1 }).then(() => built.users.markApps(["B0BOT"]));
+    for (const [principalId, canonicalId] of Object.entries({
+      B0BOT: "casey@acme.test",
+      [OIDC]: "B0BOT",
+      "sso:x": "U0LISTED",
+    })) {
+      const linked = JSON.stringify({ principalId, canonicalId, evidence: EVIDENCE });
+      assert.equal((await signed("POST", "/v1/admin/principal-links", linked, admin)).status, 400);
+    }
     const created = await signed("POST", "/v1/admin/principal-links", body, admin);
     assert.equal(created.status, 200);
     const listed = (await (await signed("GET", "/v1/admin/principal-links", "", admin)).json()) as {
@@ -394,18 +397,16 @@ describe("the portal identity gate accepts a linked sign-in for the canonical vi
   const PID = "portal-only-identity-secret-for-tests-02";
   let server: Server;
   let base: string;
-  let built: BuiltApp;
+  let built: Core;
 
   before(async () => {
     built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "principal-links-gate-")) }));
     await built.principalLinks.link({ principalId: OIDC, canonicalId: EMAIL, evidence: EVIDENCE, linkedBy: "test" });
     await built.identity.refresh(true);
     server = createInsecureTestServer(built.app, {
+      ...testCore(built),
       portalIdentitySecret: PID,
       requireSignedPortalIdentity: true,
-      scheduler: built.scheduler,
-      identity: built.identity,
-      sessionShares: built.sessionShares,
     });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -516,6 +517,7 @@ describe("canonical portal claims retain proof of the original sign-in", () => {
     installPrincipalLinks(links);
     await identity.refresh(true);
     const server = createInsecureTestServer(app.app, {
+      ...testCore(app),
       portalIdentitySecret: secret,
       requireSignedPortalIdentity: true,
       identity,
@@ -554,9 +556,9 @@ describe("canonical portal claims retain proof of the original sign-in", () => {
     await app.principalLinks.link({ principalId: OIDC, canonicalId: EMAIL, evidence: EVIDENCE, linkedBy: "qa" });
     await app.identity.refresh(true);
     const server = createInsecureTestServer(app.app, {
+      ...testCore(app),
       portalIdentitySecret: secret,
       requireSignedPortalIdentity: true,
-      identity: app.identity,
     });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     const base = `http://localhost:${(server.address() as AddressInfo).port}`;
@@ -583,5 +585,52 @@ describe("canonical portal claims retain proof of the original sign-in", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       installPrincipalLinks(null);
     }
+  });
+});
+
+describe("directory sync and bot sign-ins", () => {
+  it("splits a listed bot off the person it was linked to, and an unsynced row changes nobody", async () => {
+    const app = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "bot-split-")) }));
+    const pat = "pat@acme.test";
+    const link = (principalId: string, canonicalId = pat) =>
+      app.principalLinks.link({ principalId, canonicalId, evidence: EVIDENCE, linkedBy: "admin-alice" });
+    await link("U0BOT");
+    await link("U0STALE", "sso:stale");
+    for (const id of ["U0OLDAPP", "U0RESET"]) await app.users.record({ id, source: "turn", at: 1 });
+    await app.users.markApps(["U0OLDAPP", "U0RESET", "sso:stale"]);
+    const person = (await app.users.get(pat))!;
+    const flags = { [pat]: false, U0BOT: true, U0OLDAPP: undefined, U0RESET: false, U0STALE: false };
+    const members = Object.entries(flags).map(([principalId, isBot]) => ({
+      principalId,
+      displayName: "",
+      type: "internal" as const,
+      isBot,
+    }));
+    await app.app.upsertDirectory(members);
+    const bot = (await app.users.get("U0BOT"))!;
+    assert.deepEqual([bot.kind, bot.aliases, (await app.users.get(pat))?.aliases], ["app", ["U0BOT"], [pat]]);
+    assert.equal(app.identity.classify("U0BOT").id, "U0BOT", "the bot no longer counts as the person");
+    const [split] = await app.auditLog.tail(tenant, { limit: 5, action: "user_sign_in_split" });
+    const moved = {
+      alias: "U0BOT",
+      userId: bot.id,
+      evidence: EVIDENCE,
+      linkedBy: (await app.users.get("admin-alice"))?.id,
+    };
+    assert.deepEqual(
+      [split?.principalId, split?.resource, split?.scopeLabel, JSON.parse(split?.detail ?? "{}")],
+      ["system:directory-sync", person.id, "users", { movedSignIns: [moved] }],
+    );
+    assert.deepEqual(
+      await Promise.all(["U0RESET", "U0OLDAPP", "sso:stale"].map(async (id) => (await app.users.get(id))?.kind)),
+      ["person", "app", "app"],
+    );
+    await app.app.upsertDirectory(members);
+    const reviews = await app.auditLog.tail(tenant, { limit: 5, action: "user_sign_in_review" });
+    assert.deepEqual(
+      reviews.map((e) => e.resource),
+      [(await app.users.get("sso:stale"))?.id],
+    );
+    await assert.rejects(link("U0OLDAPP"), PrincipalLinkError);
   });
 });

@@ -1,26 +1,14 @@
 import { swallowAs } from "../util/errors.ts";
 import { isSystemActor, parseScopeId } from "../types.ts";
 
-export interface PrincipalLinkResolver {
-  canonical(key: string): string | undefined;
-  aliases(key: string): readonly string[];
-}
+import { foldPrincipalId, principalLinks } from "./person-refs.ts";
 
-let links: PrincipalLinkResolver | null = null;
-
-export function installPrincipalLinks(resolver: PrincipalLinkResolver | null): void {
-  links = resolver;
-}
-
-export function foldPrincipalId(id: string | null | undefined): string {
-  const s = (id ?? "").trim();
-  return s.includes("@") ? s.toLowerCase() : s;
-}
+export { foldPrincipalId, installPrincipalLinks, type PrincipalLinkResolver } from "./person-refs.ts";
 
 export function canonicalPerson(id: string): string {
   const key = foldPrincipalId(id);
   if (!key) return id;
-  return links?.canonical(key) ?? id;
+  return principalLinks()?.canonical(key) ?? id;
 }
 
 export class UnattestableActor extends Error {
@@ -46,16 +34,30 @@ export function attestableAudience(actorId: string | undefined, scope: string | 
   return kind === "personal" && !isSystemActor(actorId) && samePerson(actorId, ref);
 }
 
+export function ownPrivateConversation(
+  actorId: string | undefined,
+  scope: string | undefined,
+  audienceScope: string | undefined,
+): boolean {
+  return attestableAudience(actorId, scope) && attestableAudience(actorId, audienceScope);
+}
+
 export type AttestAudience = "personal" | "any";
+
+export interface AttestingTurn {
+  actAsActor?: boolean;
+  botActor?: boolean;
+}
 
 export function attestsInAudience(
   audience: AttestAudience | undefined,
   actorId: string | undefined,
   scope: string | undefined,
-  actAsActor: boolean | undefined,
+  turn: AttestingTurn,
 ): boolean {
+  if (turn.botActor === true) return false;
   if (attestableAudience(actorId, scope)) return true;
-  return audience === "any" && actAsActor === true && !!actorId && !isSystemActor(actorId);
+  return audience === "any" && turn.actAsActor === true && !!actorId && !isSystemActor(actorId);
 }
 
 export function attestedPerson(id: string | undefined, callee: string): string {
@@ -68,8 +70,15 @@ export function attestedPerson(id: string | undefined, callee: string): string {
 export function personIds(id: string): string[] {
   const key = foldPrincipalId(id);
   if (!key) return [];
-  const canonical = links?.canonical(key) ?? id.trim();
-  return [canonical, ...(links?.aliases(foldPrincipalId(canonical)) ?? [])];
+  const canonical = principalLinks()?.canonical(key) ?? id.trim();
+  return [canonical, ...(principalLinks()?.aliases(foldPrincipalId(canonical)) ?? [])];
+}
+
+export const ACTOR_HEADERS: readonly string[] = ["x-qm-actor", "x-qm-actor-aliases"];
+
+export function attestedActorHeaders(actor: string): Record<string, string> {
+  const aliases = [...new Set(personIds(actor))].filter((id) => id !== actor && attestableActor(id));
+  return { "x-qm-actor": actor, "x-qm-actor-aliases": JSON.stringify(aliases) };
 }
 
 export function ownsWebThread(threadRef: string, id: string): boolean {
@@ -84,7 +93,7 @@ export function rosterIds(id: string): string[] {
 export function personKey(id: string | null | undefined): string {
   const key = foldPrincipalId(id);
   if (!key) return "";
-  return foldPrincipalId(links?.canonical(key) ?? key);
+  return foldPrincipalId(principalLinks()?.canonical(key) ?? key);
 }
 
 export function samePerson(a: string | null | undefined, b: string | null | undefined): boolean {

@@ -104,6 +104,7 @@ function buildOrchestrator(
   teams?: TeamStore,
   runs?: RunStore,
 ) {
+  if (maxContextTokens !== undefined) agent.contextTokenBudget = () => maxContextTokens;
   const config = testConfigStore(ORG);
   const acl = createAclStore(createPostgresGrantStore(testDatabaseUrl()));
   const auditLog = createPostgresAuditLog(testDatabaseUrl());
@@ -134,7 +135,6 @@ function buildOrchestrator(
     memory: createPostgresMemoryService(testDatabaseUrl()),
     deploy,
     acl,
-    maxContextTokens,
     ...(defaultTurnWallClockMs !== undefined ? { defaultTurnWallClockMs } : {}),
     runtime: createRuntimeService(
       { config, baseModelDefault: "claude-sonnet-5" },
@@ -144,7 +144,7 @@ function buildOrchestrator(
   return { orch, sessions, errors, config };
 }
 
-function liveTurnProbe() {
+function busyThreadProbe() {
   const busyThreads = new Set<string>();
   const runs = {
     inFlightForThread: async (threadRef: string) =>
@@ -473,6 +473,28 @@ test("a model-overridden session's background pass sizes against the override's 
   assert.equal(compactCalls[0]!.runtime?.modelId, OVERRIDE, "and summarizes on the session's own model");
 });
 
+for (const [label, budget] of [
+  ["the model budget", (_model?: string, cap?: number) => cap ?? 1_000_000],
+  ["the no-window fallback", () => undefined],
+] as const) {
+  test(`the org history budget caps ${label}, so background compaction fires at the lower size`, async () => {
+    const { agent, compactCalls } = spyAgent();
+    agent.contextTokenBudget = budget;
+    const { orch, sessions, config } = buildOrchestrator(agent);
+    await config.setHistoryBudgetTokens(budgetBetweenSoftAndHard(tokensOf(...msgTexts(8))));
+    const sid = await seed(
+      sessions,
+      msgTexts(8).map((text) => user(text)),
+    );
+
+    const res = await orch.handleTurn(turn("!histcount"));
+    assert.equal(res.status, "ok");
+    assert.equal(res.reply, "history:8");
+    assert.equal((await waitForSummary(sessions, sid)).length, 1);
+    assert.equal(compactCalls.length, 1);
+  });
+}
+
 test("a rapid follow-up that outran the background pass AND is over the HARD limit blocks and compacts inline", async () => {
   const { agent, compactCalls } = spyAgent();
   const { orch, sessions } = buildOrchestrator(agent, Math.floor(tokensOf(...msgTexts(8)) * COMPACT_HARD_FRACTION));
@@ -753,7 +775,7 @@ async function untilTrue(what: string, predicate: () => boolean, deadlineMs = 3_
 
 test("the background pass waits out another live turn rather than throwing its summary away", async () => {
   const { agent, compactCalls, open } = gatedAgent();
-  const { runs, busyThreads } = liveTurnProbe();
+  const { runs, busyThreads } = busyThreadProbe();
   const { orch, sessions } = buildOrchestrator(
     agent,
     budgetBetweenSoftAndHard(tokensOf(...msgTexts(8))),
@@ -930,7 +952,7 @@ test("a retry restores a committed runtime decision after the resumed segment cr
   assert.equal(calls, 3);
 });
 
-test("only a cron automation receives task-runtime authority and each fire starts fresh", async () => {
+test("a person's fires may switch their task runtime and each fire starts fresh", async () => {
   const base = createMockAgent();
   const active = { modelId: "claude-sonnet-5", effortLevel: "high", fastMode: false };
   const outcomes: { surface: string; ok: boolean }[] = [];
@@ -982,9 +1004,9 @@ test("only a cron automation receives task-runtime authority and each fire start
   });
   assert.deepEqual(
     outcomes.map((x) => x.ok),
-    [true, false, true],
+    [true, true, true],
   );
-  assert.equal(resumed, 2);
+  assert.equal(resumed, 3);
 });
 
 test("cron and loop dispatch use purpose defaults while task handoffs and later fires stay isolated", async () => {

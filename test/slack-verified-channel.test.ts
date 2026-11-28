@@ -16,7 +16,13 @@ import { settle } from "./support/settle.ts";
 
 function fixture(options: { secondary?: boolean; failWrite?: boolean; throwWrite?: boolean } = {}) {
   const store = createPostgresDirectoryStore(testDatabaseUrl());
-  const state = { memberIds: ["U_ONE"], failMembers: false, failUser: false, writes: 0 };
+  const state = {
+    memberIds: ["U_ONE"],
+    failMembers: false,
+    failUser: false,
+    writes: 0,
+    groupRosters: [] as Array<{ groupId: string; principalIds: string[] }>,
+  };
   const client = {
     async *paginate(method: string) {
       if (method === "conversations.members") {
@@ -47,6 +53,9 @@ function fixture(options: { secondary?: boolean; failWrite?: boolean; throwWrite
           body.channelRevocations,
           body.partialChannels,
         );
+      },
+      registerGroupRoster: async (groupId: string, principalIds: readonly string[]) => {
+        state.groupRosters.push({ groupId, principalIds: [...principalIds] });
       },
     } as unknown as SlackCoreClient,
     coreSingleton: !options.secondary,
@@ -121,6 +130,13 @@ test("unknown, external and group metadata never publish an ordinary channel", a
   }
 });
 
+test("a group DM records its verified roster as a group, not a channel", async () => {
+  const { state, observe } = fixture();
+  await observe({ name: "room", is_private: true, is_mpim: true });
+  assert.equal(state.writes, 0);
+  assert.deepEqual(state.groupRosters, [{ groupId: "C_ONE", principalIds: ["U_ONE"] }]);
+});
+
 test("newer removal rejects an older in-flight live observation", async () => {
   const { store, observe } = fixture();
   await store.replaceChannels([], [], Date.now() + 60_000);
@@ -128,11 +144,11 @@ test("newer removal rejects an older in-flight live observation", async () => {
   assert.equal(await store.channelPrivacy("C_ONE"), undefined);
 });
 
-test("equal observation stamps trigger recovery without changing the internal roster", async (t) => {
+test("equal observation stamps are admitted without changing the internal roster", async (t) => {
   t.mock.method(Date, "now", () => 100_000);
   const { store, observe } = fixture();
   assert.ok((await observe()).publishMembers);
-  await assert.rejects(observe(), /not persisted before admission/);
+  assert.ok((await observe()).publishMembers);
   assert.equal(await store.channelMember("C_ONE", "U_ONE"), true);
 });
 

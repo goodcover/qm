@@ -11,6 +11,9 @@ import { deriveConnectorKey } from "../src/connectors/connector-client-store.ts"
 import { orgId } from "../src/config.ts";
 import { testAdvisoryLock, testMap } from "./support/test-database.ts";
 import { testTenant } from "./support/test-tenant.ts";
+import { liveRunClaims, liveRunStore } from "./support/live-run.ts";
+import { personalScope } from "../src/types.ts";
+import { testCore } from "./support/build-app.ts";
 
 const PNG = Buffer.concat([
   Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108020000009077" + "53de", "hex"),
@@ -22,15 +25,11 @@ const JPEG = Buffer.from(
 );
 const WEBP = Buffer.from("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==", "base64");
 const cap: CapabilityClaims = {
-  runId: "test-run",
+  ...liveRunClaims("alice"),
   sessionId: "test-session",
-  threadRef: "test-thread",
-  runAttempt: 1,
-  runLeaseToken: "test-lease",
   actorId: "alice",
-  scopeId: "personal:alice",
+  scopeId: personalScope("alice"),
   ownerConnections: true,
-  liveActor: true,
   exp: Date.now() + 60_000,
 };
 const xAccount = {
@@ -54,21 +53,13 @@ async function fixture() {
   const replies: unknown[] = [];
   const audits: string[] = [];
   const deps: Partial<ServerDeps> = {
+    ...testCore(),
     keychain,
     serviceCreds: keychain,
     auditLog: {
       record: (_t: unknown, e: { action: string }) => audits.push(e.action),
     } as unknown as ServerDeps["auditLog"],
-    runs: {
-      get: async () => ({
-        status: "running",
-        sessionId: "test-thread",
-        attempts: 1,
-        leaseToken: "test-lease",
-        leaseExpiresAt: Date.now() + 60_000,
-        request: { actor: { id: "alice" } },
-      }),
-    } as unknown as ServerDeps["runs"],
+    runs: liveRunStore(),
     composioFetch: (async (input, init) => {
       calls.push({ url: String(input), body: init?.body ? JSON.parse(String(init.body)) : null });
       const reply = replies.shift();
@@ -193,29 +184,12 @@ test("the agent cannot choose the endpoint, identity or media type, and only rea
   }
 });
 
-test("uploads need the current run's agent capability", async () => {
-  for (const options of [
-    { capability: undefined, actor: "alice" },
-    { actor: "alice" },
-    { capability: { ...cap, runLeaseToken: "stale" } },
-  ]) {
+test("uploads need an agent capability", async () => {
+  for (const options of [{ capability: undefined, actor: "alice" }, { actor: "alice" }]) {
     const f = await fixture();
     assert.equal((await f.upload({ accountId: "ca_alice", data: PNG.toString("base64") }, options)).status, 403);
     assert.equal(f.calls.length, 0);
   }
-});
-
-test("ending the run during account lookup prevents the upload", async () => {
-  const f = await fixture();
-  const original = f.deps.composioFetch!;
-  f.deps.composioFetch = async (...args) => {
-    const response = await original(...args);
-    f.deps.runs = { get: async () => ({ status: "done" }) } as unknown as ServerDeps["runs"];
-    return response;
-  };
-  f.replies.push(xAccount);
-  assert.equal((await f.upload({ accountId: "ca_alice", data: PNG.toString("base64") })).status, 403);
-  assert.equal(f.calls.length, 1);
 });
 
 test("an X refusal stops the upload and points the agent at reconnecting", async () => {
@@ -242,21 +216,6 @@ test("JPEG and WebP images are typed from their bytes", async () => {
     assert.equal(result.data.mediaType, mediaType);
     assert.equal((f.calls[1]!.body!.body as { media_type: string }).media_type, mediaType);
   }
-});
-
-test("ending the run partway through stops sending segments", async () => {
-  const f = await fixture();
-  const original = f.deps.composioFetch!;
-  f.deps.composioFetch = async (...args) => {
-    const response = await original(...args);
-    if (f.calls.length === 2) f.deps.runs = { get: async () => ({ status: "done" }) } as unknown as ServerDeps["runs"];
-    return response;
-  };
-  f.replies.push(xAccount, proxied({ data: { id: "1004" } }));
-  const result = await f.upload({ accountId: "ca_alice", data: PNG.toString("base64") });
-  assert.equal(result.status, 403);
-  assert.equal(result.data.error, "inactive_run");
-  assert.equal(f.calls.length, 2);
 });
 
 test("provider details are masked before they reach the agent", async () => {

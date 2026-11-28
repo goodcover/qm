@@ -6,15 +6,17 @@ Gateway requests also say which work they serve, so the gateway can attribute sp
 
 QM discovers models using authenticated `GET /v1/models` and `GET /model_group/info`, the end-user metadata endpoint implemented by LiteLLM. A base URL ending in `/v1` is supported; both endpoints retain any preceding path prefix. Discovery uses the same key as inference, rejects redirects, and ignores upstream credential and endpoint fields.
 
-Only models listed by both endpoints, marked as chat models with tool support, and carrying valid context, output and pricing metadata are offered. Discovered IDs are namespaced as `gateway/<upstream-id>`. Groups whose metadata identifies only Anthropic providers use native Messages, preserving signed thinking blocks across tool calls. Groups whose providers are exclusively OpenAI or Azure use Responses, including native file inputs. Other groups use OpenAI-compatible streaming chat completions. Reasoning controls are enabled for native Anthropic and OpenAI/Azure groups; other provider combinations use standard chat without requesting reasoning effort. The gateway owns provider translation and group capabilities. QM selects the protocol from provider metadata, never model names. Gateways must expose `/v1/messages` for Anthropic groups and `/v1/responses` for OpenAI/Azure groups. PDF inputs on chat-completion routes require vision capability and a provider set consisting only of Anthropic, OpenAI, Azure, Gemini or Vertex. Unknown or mixed unsupported provider groups use bounded text extraction.
+Only models listed by both endpoints, marked as chat models with tool support, and carrying valid context, output and pricing metadata are offered. Discovered IDs are namespaced as `gateway/<upstream-id>`. Groups whose metadata identifies only Anthropic providers use native Messages, preserving signed thinking blocks across tool calls. Groups whose providers are exclusively OpenAI or Azure use Responses, including native file inputs. Other groups use OpenAI-compatible streaming chat completions. Reasoning controls follow the group's `supports_reasoning` flag on every protocol. Chat-completion groups send `reasoning_effort` when `supported_openai_params` lists it, and a group that advertises `supported_reasoning_efforts` receives only those levels: a requested level it lacks moves to the next higher level it takes, or to the highest below it when none is higher. The gateway owns provider translation and group capabilities. QM selects the protocol from provider metadata, never model names. Gateways must expose `/v1/messages` for Anthropic groups and `/v1/responses` for OpenAI/Azure groups. PDF inputs on chat-completion routes require vision capability and a provider set consisting only of Anthropic, OpenAI, Azure, Gemini or Vertex. Unknown or mixed unsupported provider groups use bounded text extraction.
 
 Availability refreshes on demand every five minutes and before inference when expired. Successful refreshes replace the catalog, including an empty catalog. After discovery has succeeded, a failed refresh disables gateway routes until recovery without interrupting independent direct providers, with retries after thirty seconds. In-flight requests are not cancelled; the gateway still enforces its key permissions on every call. Retired selections remain in conversation history but cannot issue a new request through a different provider.
+
+Each model id has one route. `gateway/<provider>/<model>` ids always use the gateway, and `custom/<provider>/<model>` ids use that custom provider's key. A plain id such as `claude-opus-5-5` that the gateway maps uses the gateway until an admin saves the organization's own key for that provider (Anthropic, OpenAI or OpenRouter), then it uses that key; memory embeddings follow the same rule. Saving the key also moves the organization's base model and its fallback, cron, subagent and app-edit models off the gateway when they still use it, to that provider's default model. The admin sees what moved. Moving back is an admin choice: pick a gateway model as the default again. Turns on a personal AI account don't give sandbox code gateway access. Deployment environment keys do not change routing.
 
 `MODEL_GATEWAY_MODELS` is optional and accepts the existing `local-id=upstream-id` pairs. These provide compatibility aliases using QM's existing native model definitions; they do not limit discovered models. After discovery succeeds, aliases are usable only while their upstream IDs remain advertised. Gateways without the discovery endpoints can continue to use explicit mappings. Before the first successful discovery, failures leave those configured routes available. This compatibility fallback never restores a route removed by a successful discovery.
 
 For LiteLLM deployments, allow the two authenticated GET endpoints alongside inference paths. Do not expose administrative `/model/info` or key-management routes to enable discovery. Gateways implementing only the OpenAI model-list endpoint can use explicit mappings or implement the metadata contract below.
 
-The metadata endpoint returns `{"data": [...]}` with one object per model group. QM uses `model_group`, `mode`, `supports_function_calling`, `max_input_tokens`, `max_output_tokens`, `input_cost_per_token`, and `output_cost_per_token`. Optional fields include `providers`, `supports_vision`, `supports_reasoning`, `supports_adaptive_thinking`, `supported_openai_params`, `cache_read_input_token_cost`, and `cache_creation_input_token_cost`. Prices are per token and converted to per-million-token prices for QM. Missing cache prices use the input rate. Input capacity is used conservatively as the context budget; output capacity must be smaller.
+The metadata endpoint returns `{"data": [...]}` with one object per model group. QM uses `model_group`, `mode`, `supports_function_calling`, `max_input_tokens`, `max_output_tokens`, `input_cost_per_token`, and `output_cost_per_token`. Optional fields include `providers`, `supports_vision`, `supports_reasoning`, `supports_adaptive_thinking`, `supported_openai_params`, `supported_reasoning_efforts`, `cache_read_input_token_cost`, and `cache_creation_input_token_cost`. Prices are per token and converted to per-million-token prices for QM. Missing cache prices use the input rate. Input capacity is used conservatively as the context budget; output capacity must be smaller.
 
 LiteLLM group metadata may combine capabilities and maximum limits from multiple deployments. It is a gateway contract, not a guarantee that every backing deployment has identical capabilities.
 
@@ -52,29 +54,39 @@ credentials or falls back to them on account or gateway errors.
 
 ## Sandbox code
 
-When a gateway is configured, code the agent runs in its sandbox reaches the gateway through core instead of
-holding a provider key. Internal turns outside strict posture get `MODEL_GATEWAY_URL`, which points at core's
-`/v1/sandbox-model` prefix, and `MODEL_GATEWAY_TOKEN`, a capability token bound to the turn's actor and
-conversation scope that expires with the turn's other sandbox tokens. The agent is told both are set. Scheduled and
-other unattended turns get them too, without a grant: the token authorizes gateway inference and nothing else.
-Strict posture issues neither. The gateway key never enters the sandbox.
+Code the agent runs in its sandbox reaches the company's models through core instead of holding a provider key.
+Internal turns outside strict posture get `MODEL_GATEWAY_URL`, which points at core's `/v1/sandbox-model` prefix, and
+`MODEL_GATEWAY_TOKEN`, a capability token bound to the turn's actor and conversation scope that expires with the turn's
+other sandbox tokens. The agent is told both are set. Scheduled and other background turns get them too, without a
+grant: the token authorizes model inference and nothing else. Strict posture issues neither. No provider or gateway
+key enters the sandbox.
 
-Core forwards any JSON request under the prefix to the same path on the gateway, so `$MODEL_GATEWAY_URL/v1/...`
-behaves as an OpenAI-compatible base URL. It accepts the token as `Authorization: Bearer`, `x-api-key`, or
-`x-agent-capability`, only on these routes, and passes on `accept`, `content-type`, `anthropic-version` and
-`anthropic-beta`. `GET /v1/models` lists the models the gateway offers by the same IDs the model picker uses.
-A body naming a `model` must use one of those IDs; core rewrites it to the gateway's upstream ID. Every JSON object
-body gets its end user (`user`, or `metadata.user_id` for `/v1/messages`) replaced with a keyed hash of the actor,
-so the gateway can attribute spend without receiving identities and the client cannot name someone else. Requests also
-carry the request context headers above with purpose `sandbox`, and `x-qm-actor` is that same hash. Core adds the gateway key and streams the response back; a client disconnect
-cancels the upstream call. Strict posture and an exhausted per-actor QM budget refuse requests; the budget is
-checked but not charged, since the gateway meters spend. Upstream 401, 403 and 5xx responses are reported as 502;
-other errors keep their status and `retry-after`, with the gateway key redacted.
+`GET /v1/models` lists what the company's turns can use, by the same IDs the model picker uses, with `owned_by` saying
+who bills each: `gateway` or `organization`. A model the gateway names is forwarded to it as described below. Every other
+listed model carries `endpoints: ["/v1/chat/completions"]`: core resolves it with the same model route a turn would use
+(a saved provider key, a deployment key, a custom provider, a company subscription, or a gateway model the gateway does
+not name directly) and translates OpenAI chat completions (text, inline data-URL images passed to the provider as sent, and
+an optional `json_schema` response format; no tools or streaming) into the route's protocol through the same code the
+browser model uses, returning a non-streamed completion. Other paths and streaming are refused for these with a 400
+that says so, and provider errors come back with their text. Calls billed to the organization are charged to the
+actor's QM budget, since no gateway meters them.
 
-The gateway key's permissions are the only control over which endpoints and models sandbox code can reach, since
-every path under the prefix is forwarded with that key. Give the gateway a key scoped to inference on the offered
+For gateway models, core forwards any JSON request under the prefix to the same path on the gateway, so
+`$MODEL_GATEWAY_URL/v1/...` behaves as an OpenAI-compatible base URL. It accepts the token as `Authorization: Bearer`,
+`x-api-key`, or `x-agent-capability`, only on these routes, and passes on `accept`, `content-type`,
+`anthropic-version` and `anthropic-beta`. A body naming a `model` must use a listed ID; core rewrites it to the
+gateway's upstream ID. Every JSON object body gets its end user (`user`, or `metadata.user_id` for `/v1/messages`)
+replaced with a keyed hash of the actor, so the gateway can attribute spend without receiving identities and the client
+cannot name someone else. Requests also carry the request context headers above with purpose `sandbox`, and
+`x-qm-actor` is that same hash. Core adds the gateway key and streams the response back; a client disconnect cancels
+the upstream call. Strict posture and an exhausted per-actor QM budget refuse requests; the budget is checked but not
+charged. Upstream 401, 403 and 5xx responses are reported as 502; other errors keep their status and `retry-after`,
+with the gateway key redacted.
+
+The gateway key's permissions are the only control over which gateway endpoints and models sandbox code can reach,
+since every path under the prefix is forwarded with that key. Give the gateway a key scoped to inference on the offered
 models, never a master or admin key, and keep client-side credentials and endpoint overrides disabled on it
-(LiteLLM's default). Without a gateway, neither variable is set and sandbox code needs its own credential.
+(LiteLLM's default).
 
 ## Ultrafast
 

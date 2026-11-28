@@ -1,4 +1,5 @@
 import type { PersonaService } from "../../personas/persona-service.ts";
+import type { UiStateStore } from "../../surfaces/ui-state.ts";
 import type { AdmittedWork } from "../../util/admitted-work.ts";
 import type { TraceCarrier } from "../../../plugins/chassis/src/error-reporting.ts";
 import type { GoalCreateInput } from "../../agent/goal.ts";
@@ -117,6 +118,7 @@ export interface OrchestratorDeps {
   resolveSessionRuntime?: (route: SessionRoute) => Promise<RuntimeChoice>;
   sessions: SessionStore;
   sessionStateBus?: SessionStateBus;
+  uiState?: UiStateStore;
   sessionSyscalls?: SessionSyscallsFactory;
   files: FileArtifactStore;
   toolOutput: ToolOutputStore;
@@ -125,7 +127,6 @@ export interface OrchestratorDeps {
   advisoryLock: AdvisoryLock;
   auditLog: AuditLog;
   budget?: BudgetTracker;
-  maxContextTokens?: number;
   execTimeoutMs: number;
   execTimeoutCeilingMs: number;
   approvalSummaryTimeoutMs?: number;
@@ -139,7 +140,6 @@ export interface OrchestratorDeps {
   capabilitySecret?: string;
   capabilityTokenCompression?: boolean;
   apiBaseUrl?: string;
-  sandboxModels?: boolean;
   publicWebUrl?: string;
   webhookPublicUrl?: string;
   deploy: DeployService;
@@ -183,7 +183,7 @@ export interface OrchestratorDeps {
   deliveries: DeliveryStore;
   directory: DirectoryStore;
   projects?: Pick<ProjectStore, "recognizes" | "name">;
-  personas?: Pick<PersonaService, "forTurn">;
+  personas?: Pick<PersonaService, "forTurn" | "startOnDefaultModel" | "adopt">;
   isCurrentSharedScopeMember?: IsCurrentSharedScopeMember;
   currentScopeMembers?: import("../../resolution/scope-membership.ts").CurrentScopeMembers;
   managedGroups?: Pick<ManagedGroupDirectory, "recognizes" | "members" | "version" | "withVersion" | "slackChannel">;
@@ -195,6 +195,7 @@ export interface OrchestratorDeps {
   surfaceCache?: SurfaceCache;
   channelPolicy?: ChannelPolicyStore;
   replyCheck?: import("../../decisions/hooks.ts").ReplyCheckFactory;
+  decide?: ReturnType<typeof import("../../decisions/hooks.ts").createDecisionHooks>;
   surfaceDebugFooter?: boolean;
 }
 

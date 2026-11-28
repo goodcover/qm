@@ -2,7 +2,6 @@ import {
   ACCOUNT_ID,
   type ComposioAccountRecord,
   EXECUTE_TIMEOUT_MS,
-  activeRun,
   composioUserIds,
   credential,
   activeOwnedAccount,
@@ -234,7 +233,6 @@ async function proxy(ctx: ApiCtx): Promise<void> {
   try {
     account = await pickAccount(ctx, access, input, toolkits);
     if (!account) return;
-    if (!(await activeRun(ctx))) return;
     const contentType = input.headers.find((h) => h.name.toLowerCase() === "content-type")?.value;
     const binaryBody =
       input.bodyBase64 ??

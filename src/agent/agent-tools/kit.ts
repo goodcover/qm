@@ -4,9 +4,14 @@ import { Type, type TSchema } from "typebox";
 import { Check } from "typebox/value";
 import { NeedsApproval } from "../../tools/primitives.ts";
 import { isObj } from "../../util/objects.ts";
+import { APPROVAL_LIFETIME_MS } from "../../types.ts";
 import type { ToolContextRef, AgentToolsOptions } from "../agent-tools.ts";
 
 import { createRecorder } from "./record.ts";
+
+export function blockedForApprovalText(reason: string): string {
+  return `[blocked: needs human approval] ${reason}. If nobody answers the card within ${APPROVAL_LIFETIME_MS / 60_000} minutes, it expires and can no longer be approved.`;
+}
 
 export function text(s: string) {
   return { content: [{ type: "text" as const, text: s }], details: {} };
@@ -31,7 +36,7 @@ export const outboundSandboxSchema = Type.Optional(
 export const sandboxSelector = (description: string) => Type.Optional(Type.String({ minLength: 1, description }));
 
 export function createToolKit(ref: ToolContextRef, opts?: AgentToolsOptions) {
-  const recorder = createRecorder(ref);
+  const recorder = createRecorder(ref, opts?.surfacePrompt?.transcript === true);
   const { recordResult } = recorder;
   const approvalUnavailableResult = (callId: string, summary: Record<string, unknown>, reason: string) =>
     recordResult(
@@ -61,7 +66,7 @@ export function createToolKit(ref: ToolContextRef, opts?: AgentToolsOptions) {
     return recordResult(
       callId,
       { ...summary, blocked: "needs_approval", reason: e.approvalReason },
-      { ...text(`[blocked: needs human approval] ${e.approvalReason}`), terminate: true },
+      { ...text(blockedForApprovalText(e.approvalReason)), terminate: true },
       true,
     );
   };
@@ -121,7 +126,12 @@ export function createToolKit(ref: ToolContextRef, opts?: AgentToolsOptions) {
             true,
           );
         }
-        return actions[String(params.action)]!.execute(callId, params, signal, onUpdate, ctx);
+        try {
+          return await actions[String(params.action)]!.execute(callId, params, signal, onUpdate, ctx);
+        } catch (e) {
+          if (e instanceof NeedsApproval) return blockOnApproval(callId, e, undefined, { tool: name });
+          throw e;
+        }
       },
     });
   }

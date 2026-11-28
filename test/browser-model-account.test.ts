@@ -2,12 +2,13 @@ import "./support/auto-fake-sprites.ts";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
-import { buildApp, serverDeps } from "../src/wiring.ts";
+import { buildApp } from "../src/wiring.ts";
 import { createServer } from "../src/api/server.ts";
 import { BROWSER_MODEL_AUD, mintCapabilityToken, type CapabilityClaims } from "../src/auth/capability-token.ts";
 import { testConfig, TEST_CAPABILITY_SECRET } from "./support/test-config.ts";
 import { stopAtEnd } from "./support/build-app.ts";
 import { COMPANY_CHATGPT_CREDENTIAL, saveCompanyChatGPTLogin } from "./support/company-chatgpt-login.ts";
+import { personalScope } from "../src/types.ts";
 
 type Upstream = { host: string; headers: Headers; body: Record<string, unknown> };
 
@@ -23,7 +24,7 @@ function anthropicToolResult(input: Record<string, unknown>): Response {
     {
       type: "content_block_start",
       index: 0,
-      content_block: { type: "tool_use", id: "t", name: "browser_result", input: {} },
+      content_block: { type: "tool_use", id: "t", name: "structured_result", input: {} },
     },
     { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } },
     { type: "content_block_stop", index: 0 },
@@ -39,7 +40,7 @@ async function browserEndpoint(
 ) {
   const config = testConfig({ signingSecret: "ingress-secret".repeat(3), ...overrides });
   const built = stopAtEnd(buildApp(config));
-  const server = createServer(built.app, serverDeps(config, built));
+  const server = createServer(built.app, built);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const calls: Upstream[] = [];
@@ -68,7 +69,7 @@ async function browserEndpoint(
         "x-agent-capability": await mintCapabilityToken(
           {
             actorId: "U1",
-            scopeId: "personal:U1",
+            scopeId: personalScope("U1"),
             aud: BROWSER_MODEL_AUD,
             sessionId: "browser-session",
             exp: Date.now() + 60_000,
@@ -114,7 +115,7 @@ test("browser requests run on the person's own Claude key, as their session does
   );
   assert.equal(calls[0]?.host, "api.anthropic.com");
   assert.equal(calls[0]?.headers.get("x-api-key"), "personal-claude-key");
-  assert.deepEqual(calls[0]?.body.tool_choice, { type: "tool", name: "browser_result" });
+  assert.deepEqual(calls[0]?.body.tool_choice, { type: "tool", name: "structured_result" });
   assert.match(JSON.stringify(calls[0]?.body.system), /Browse safely/);
   assert.match(JSON.stringify(calls[0]?.body.messages), /"media_type":"image\/png"/);
 

@@ -401,8 +401,7 @@ export function createMockAgent(): Agent {
         reply = result.stdout.trim() || result.stderr.trim() || `(exit ${result.code})`;
       } else if (command0.startsWith("!run ") || command0.startsWith("!scratch ")) {
         const tag = command0.startsWith("!scratch ") ? "!scratch " : "!run ";
-        const inboxDir = / shared \S+ \(\.\/(\S+)\/[^/)]+\)\./.exec(turn.environment ?? "")?.[1] ?? "inbox";
-        const command = cmd.slice(cmd.indexOf(tag) + tag.length).replaceAll("{INBOX}", inboxDir);
+        const command = cmd.slice(cmd.indexOf(tag) + tag.length);
         if (gateTool("execute")) {
           await record({ kind: "ToolCall", tool: "execute", body: { command, blocked: "needs_approval" } });
           usedTool = true;
@@ -558,6 +557,23 @@ export function createMockAgent(): Agent {
         const written = await turn.tools.memoryAdd([fact]);
         usedTool = true;
         reply = written === null ? "(memory unavailable)" : `remembered ${written.added}`;
+      } else if (command0.startsWith("!memoryforget ")) {
+        const ids = command0.slice("!memoryforget ".length).trim().split(" ");
+        usedTool = true;
+        reply = await turn.tools.memoryDelete(ids, "forget").then(
+          (forgot) => (forgot === null ? "(memory unavailable)" : `forgot ${forgot.forgotten}`),
+          (error: Error) => {
+            if (!(error instanceof NeedsApproval)) return error.message;
+            collected.push({
+              command: error.command,
+              reason: error.approvalReason,
+              kind: error.kind,
+              ...(error.approvalKey ? { approvalKey: error.approvalKey } : {}),
+              ...(error.grantModes ? { grantModes: error.grantModes } : {}),
+            });
+            return `[blocked] ${error.approvalReason}`;
+          },
+        );
       } else if (command0.startsWith("!skill-run ")) {
         const rest = command0.slice(11).trim();
         const sp = rest.indexOf(" ");
@@ -616,7 +632,9 @@ export function createMockAgent(): Agent {
           }
         }
         await record({ kind: "ToolCall", tool: "attach", body: { files: paths } });
-        const r = await turn.tools.attach(paths);
+        const r = await turn.tools.attach(
+          paths.map((p) => (p.startsWith("file_id:") ? { file_id: p.slice("file_id:".length) } : p)),
+        );
         await record({ kind: "ToolResult", tool: "attach", body: r.ok ? { ok: true, files: r.files } : { ok: false } });
         usedTool = true;
         if (tag === "!attachsilent ") silent = turn.replyOptional === true;
@@ -815,6 +833,7 @@ export function createMockAgent(): Agent {
 
       if (turn.onDelta) for (const chunk of streamChunks(reply)) turn.onDelta(chunk);
 
+      if (!silent) reply = turn.closingReply?.(reply) ?? reply;
       await record({ kind: "AgentMessage", text: reply });
       const modelCalls = usedTool ? 2 : 1;
       const steps = Array.from({ length: modelCalls }, (_, step) => callUsage(step));
@@ -878,7 +897,7 @@ export function createMockAgent(): Agent {
             else if (/^(my|i'm|i am|i prefer|i work|i use|i like|call me)\b/i.test(sentence)) facts.push(sentence);
           }
         }
-        return Promise.resolve(facts.length ? facts.map((fact) => `- ${fact}`).join("\n") : "NONE");
+        return Promise.resolve(JSON.stringify(facts.map((text) => ({ text, sensitivity: "ordinary" }))));
       }
       return Promise.resolve(`mock one-shot reply to: ${prompt.slice(0, 200)}`);
     },

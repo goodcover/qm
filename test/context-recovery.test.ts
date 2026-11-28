@@ -12,13 +12,14 @@ import { testDatabaseUrl } from "./support/test-database.ts";
 import { createPostgresErrorLog } from "../src/admin/postgres-error-log.ts";
 import type { SessionStore } from "../src/sessions/session-store.ts";
 import { testTenant as tenant } from "./support/test-tenant.ts";
+import { personalScope } from "../src/types.ts";
 
 const modelContext = async (sessions: SessionStore, sessionId: string) =>
   forModelContext((await sessions.getContextWindow(sessionId)).items);
 
-async function fixture() {
+async function fixture(keepPercent: number | null = null) {
   const sessions = createPostgresSessionStore(testDatabaseUrl());
-  const session = await sessions.getOrCreateByThread("recovery", "dm", "personal:test");
+  const session = await sessions.getOrCreateByThread("recovery", "dm", personalScope("test"));
   const writer = { sessionId: session.id };
   for (let i = 0; i < 12; i++)
     await sessions.append(writer, {
@@ -26,6 +27,7 @@ async function fixture() {
       text: `old message ${i} `.repeat(100),
     });
   const agent = {
+    contextTokenBudget: () => 500,
     compactHistory: async (): Promise<string> => {
       throw new Error("summary unavailable");
     },
@@ -34,14 +36,14 @@ async function fixture() {
     sessions,
     errors: createPostgresErrorLog(testDatabaseUrl()),
     agent,
-    maxContextTokens: 500,
+    config: { getCompactionSettingsDurable: async () => ({ keepPercent, historyBudgetTokens: null }) },
   } as unknown as OrchestratorDeps);
   const input = {
     tenant,
     session,
     writer,
     visibleHistory: await modelContext(sessions, session.id),
-    scopeId: "personal:test",
+    scopeId: personalScope("test"),
     orgScopeId: "org:test",
     actorId: "test",
   };
@@ -59,6 +61,19 @@ test("mandatory summarizer failure recovers instead of wedging the pending turn"
 async function refresh(f: Awaited<ReturnType<typeof fixture>>) {
   f.input.visibleHistory = await modelContext(f.sessions, f.input.session.id);
 }
+
+test("the org compaction keep percent sets how much recent history recovery keeps", async () => {
+  const kept = async (percent: number | null) => {
+    const f = await fixture(percent);
+    for (let i = 0; i < 30; i++)
+      await f.sessions.append(f.input.writer, { kind: "UserMessage", text: `note ${i} `.repeat(5) });
+    await refresh(f);
+    return estimateHistoryTokens((await f.compaction.compactRecent(f.input)).slice(1));
+  };
+  const [low, standard, high] = [await kept(20), await kept(null), await kept(60)];
+  assert.ok(low < standard && standard < high);
+  assert.ok(standard <= 200 && high <= 300 && low <= 100);
+});
 
 test("recent recovery preserves a fitting saved summary without a model call", async () => {
   const f = await fixture();

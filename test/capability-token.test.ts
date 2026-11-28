@@ -13,6 +13,7 @@ import {
   verifyCapabilityToken,
   type CapabilityClaims,
 } from "../src/auth/capability-token.ts";
+import { personalScope } from "../src/types.ts";
 
 const SECRET = "test-signing-secret";
 const tenantClaim = (): { tenant?: string } => {
@@ -21,8 +22,8 @@ const tenantClaim = (): { tenant?: string } => {
 };
 const claims = (over: Partial<CapabilityClaims> = {}): CapabilityClaims => ({
   actorId: "U1",
-  scopeId: "personal:U1",
-  destination: { type: "slack", target: "D123", audienceScopeId: "personal:U1" },
+  scopeId: personalScope("U1"),
+  destination: { type: "slack", target: "D123", audienceScopeId: personalScope("U1") },
   exp: Date.now() + CAPABILITY_TTL_MS,
   ...over,
 });
@@ -65,7 +66,7 @@ test("compressed capability envelopes reject malformed and oversized claims", as
     assert.equal(await verifyCapabilityToken(await mintSignedPayload(value, SECRET), SECRET), null);
   }
   await assert.rejects(mintCapabilityToken(claims({ threadRef: "x".repeat(1024 * 1024) }), SECRET), /size limit/);
-  for (const invalid of [{ timezone: "not-a-zone" }, { liveActor: "yes" }, { runAttempt: 0 }]) {
+  for (const invalid of [{ timezone: "not-a-zone" }, { personAuthority: "yes" }, { runAttempt: 0 }]) {
     const token = await mintSignedPayload(
       {
         encoding: "deflate-raw",
@@ -184,9 +185,9 @@ test("a deployment claim round-trips and must be a non-empty string", async () =
     ...tenantClaim(),
     ...c,
   });
-  for (const deployment of [7, "", null] as unknown[]) {
-    const token = await mintCapabilityToken(claims({ deployment } as Partial<CapabilityClaims>), SECRET);
-    assert.equal(await verifyCapabilityToken(token, SECRET), null, `deployment=${JSON.stringify(deployment)}`);
+  for (const publishedApp of [7, "", null] as unknown[]) {
+    const token = await mintCapabilityToken(claims({ deployment: publishedApp } as Partial<CapabilityClaims>), SECRET);
+    assert.equal(await verifyCapabilityToken(token, SECRET), null, `deployment=${JSON.stringify(publishedApp)}`);
   }
 });
 

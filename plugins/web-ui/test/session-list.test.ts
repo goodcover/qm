@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { appState } from "../src/shell-state.ts";
 import {
   automationRunLabel,
+  chatSurfaceOf,
+  repliesAsViewer,
   surfaceOf,
   activityOf,
   cronRowMeta,
@@ -453,6 +456,14 @@ test("conversations with a persona you can use group under that persona instead 
   assert.deepEqual(groups, { "persona:ada": ["1"], "personal:alice": ["2", "3"], "persona:idle": [] });
 });
 
+test("sorting by activity drops persona groups so persona chats sit in the flat list", () => {
+  const personas = [{ scopeId: "persona:ada", name: "Ada", kind: "persona" as const }];
+  const withAda = { ...saved("1", "web:alice:ada"), personaId: "ada" };
+  assert.deepEqual(groupProjectSessions([withAda], sidebarProjectSeeds([], true, personas)), [
+    { kind: "session", session: withAda },
+  ]);
+});
+
 test("a pending (not-yet-sent) chat in a project scope nests under its project", () => {
   const seeds = [{ scopeId: "group:web-project-p1", name: "P1" }];
   const fresh = { ...pending("web:alice:new"), type: "group" as const, scopeId: seeds[0]!.scopeId };
@@ -673,13 +684,24 @@ test("sidebar excludes attached subagents including pinned and orphaned children
   assert.deepEqual(sidebarSessions([parent, child, pinned, orphan, detached]), [parent, detached]);
 });
 
-test("surfaceOf shows only stored web and Slack surfaces as themselves", () => {
-  assert.deepEqual([{ surface: "slack" }, { surface: "web" }, { surface: "swarm" }, {}].map(surfaceOf), [
-    "slack",
-    "web",
-    "core",
-    "core",
-  ]);
+test("surfaceOf tells web chats, the chat surfaces the server names, and everything else apart", () => {
+  const sessions = [{ surface: "slack" }, { surface: "partner-chat" }, { surface: "web" }, { surface: "swarm" }, {}];
+  appState.me = {
+    user: "tester",
+    personalScope: "personal:tester",
+    org: "test",
+  };
+  assert.deepEqual(sessions.map(surfaceOf), ["core", "core", "web", "core", "core"]);
+  appState.me.chatSurfaces = [
+    { kind: "slack", label: "Slack" },
+    { kind: "partner-chat", label: "Community chat" },
+  ];
+  assert.deepEqual(sessions.map(surfaceOf), ["chat", "chat", "web", "core", "core"]);
+  assert.deepEqual(
+    sessions.map((s) => chatSurfaceOf(s)?.label ?? null),
+    ["Slack", "Community chat", null, null, null],
+  );
+  assert.deepEqual(sessions.map(repliesAsViewer), [true, false, false, false, false]);
 });
 
 test("sidebar excludes cron, webhook, and loop runs but keeps conversations", () => {

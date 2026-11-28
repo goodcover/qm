@@ -3,7 +3,7 @@
 A swarm coordinates ordinary QM sessions. The initiating session is its root;
 workers have their own durable transcripts, runs, identity, and editable JSON
 character/context. The existing authenticated session viewer lists worker sessions
-with a `Swarm worker` title. Worker transcripts remain read-only for ordinary messages in the web UI, but the requesting human can allow or deny pending approvals there. Discovery returns their session IDs and portal-relative
+with a `Swarm worker` title. Worker transcripts remain read-only for ordinary messages in the web UI, but the requesting human can approve or decline pending approvals there. Discovery returns their session IDs and portal-relative
 `sessionUrl` links. Session activity and results use the normal viewer and run APIs.
 
 ## Deployment
@@ -28,7 +28,9 @@ a Slack bot's turn is kept off a person's swarm computers. Releases from before 
 field leave it unset; `durable-map/swarms/0040-stamp-computers` stamps the computers of
 existing swarms once at startup. Drain an older release's cores and workers before
 upgrading from it, because a computer the older release provisions after that migration
-stays unmarked.
+stays unmarked. A computer a person's swarm takes as its forum counts as used by a person;
+`durable-map/swarms/0041-mark-forums-person-used` marks the forums of existing
+swarms the same way once at startup and needs the same drain first.
 
 ## Agent API
 
@@ -92,7 +94,7 @@ provider creation/retry loops.
 Each worker gets a dedicated **blank** computer owned by the parent's
 authorization scope. No parent files are copied. Data access, keychain policy,
 memory resolution, and approval grants continue through QM's existing scope and
-identity rules; a worker turn carries no person's live authority of its own. Session
+identity rules; a worker turn carries no person's authority of its own. Session
 grants belong only to the session that received them, not its workers. A computer's backing storage key
 is not an authorization principal. Existing provider persistence behavior is
 unchanged; swarms add no filesystem snapshots, immutable copies, or restores.
@@ -158,7 +160,7 @@ a notification for the root or for a worker the bot may no longer direct is stor
 `mailbox` instead of waking it, so no bot turn runs for it; a person's next turn in the
 root reads it. A queued notification means the run was accepted, not that the agent has
 finished. Idle recipients wake through the normal durable worker queue. Active
-recipients receive queued unattended turns, not forged human steer signals.
+recipients receive queued turns, not forged human steer signals.
 Notification enqueue uses a stable deduplication key so a crash between enqueue
 and acknowledgment does not enqueue another run. Agent-only turns have no Slack
 delivery target, and the delivery layer also refuses swarm result delivery.
@@ -252,7 +254,7 @@ allowed to view that session and belong to the swarm scope. People can inspect t
 swarm and send `control` actions; `spawn`, `send`, `context` and message reads are
 agent-only. Request actor and provenance selector fields are rejected rather than
 ignored. Human-origin actions are separately recorded; their asynchronous
-notifications still run unattended.
+notifications run as queued agent turns.
 
 Agent operations require credentials bound to the exact session, run attempt, and
 unexpired execution lease. Swarm writes recheck that lease inside their database
@@ -262,17 +264,19 @@ operations. A Slack bot's turn cannot direct a person's swarm: `inspect`, `spawn
 the swarm. Once anyone other than that bot has posted a swarm message, or a person's turn has worked on one of the swarm's computers, the bot's root
 turn and every worker it started lose that access too. Only the bot's own turns
 can add workers to a swarm a bot started: a person's turn that tries is refused, so
-every worker in a bot-started swarm is the bot's work and runs as the bot. The same rule covers the board and worker computers a
+every worker in a bot-started swarm is the bot's work and runs as the bot. A swarm counts as bot-started when the turn that starts it does a bot's work, and forks of its workers are bot work too. The same rule covers the board and worker computers a
 swarm creates: a bot's turn that may not direct the swarm cannot list them, reach them with
 `sandbox_id`, make one the conversation's default, use one a person made the default, or
 run on its own worker computer. The check runs each time the turn uses a computer, so a
 turn that is already running loses that access as soon as someone else posts or a person's turn works on one of those computers. Background
 jobs on those computers are covered too: the bot's `background` list leaves them out, it
 cannot watch them, and a watch it armed while it could stops reading the job's output.
-When the bot loses that access, its turns still running in the swarm's threads or on the swarm's computers are told to stop, and background jobs its turns started on the swarm's board and worker computers are stopped and marked reaped.
+When the bot loses that access, its turns still running in the swarm's threads or on the swarm's computers are told to stop, and the process reaper sweeps right away: it stops the bot's background jobs on the swarm's board and worker computers and marks them reaped, by the rule in [Sandbox resources](sandbox-resources.md) that stops a bot's jobs on any computer it may no longer use. The reaper is the only thing that stops them, and one sweep runs at a time across instances, so a job a running sweep missed waits for the next periodic sweep.
 A computer supplied as `forumSandboxId` stays an ordinary computer of its scope, which is
 why a swarm a bot starts never takes one, from the bot or from a person: every computer in
-a swarm a bot starts belongs to the swarm. A person's own swarm can still take one.
+a swarm a bot starts belongs to the swarm. A person's own swarm can still take one, and
+taking it counts as a person using that computer, so from then on a Slack bot's turn can
+no longer use it, even when the bot made it.
 Worker sessions never inherit the root session's command or security-screen
 approval grants; a worker must obtain its own approval. Auto screening receives host-verified swarm delegation provenance, so routine delegated tasks and in-swarm reporting are distinguished from external instructions. Delegation does not authorize credential disclosure, permission changes, or overriding higher-priority instructions; those remain screened. Frozen swarm roster checks
 apply to swarm notifications, not ordinary human follow-ups in the root session.

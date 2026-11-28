@@ -78,6 +78,8 @@ import {
   mergeFirstPage,
   rowIndicators,
   type RowIndicators,
+  chatSurfaceOf,
+  repliesAsViewer,
   surfaceOf,
   splitPinned,
   upsertSessions,
@@ -87,10 +89,10 @@ import {
   type ChatBrowseStatus,
 } from "./session-list";
 import { tip } from "./tooltip";
-import { chatWithPersonaId, personaEditable, personaGlyph, personaSeeds, viewPersona } from "./personas";
+import { chatWithPersonaId, personaEditable, personaGlyph, personaName, personaSeeds, viewPersona } from "./personas";
 import { errMessage, swallow, swallowAs } from "../../chassis/src/errors";
 import { copyText, menuSelect, relTime, sheenLabel, workingWave } from "./ui";
-import { slackMark } from "./slack-mark";
+import { chatSurfaceMark } from "./surface-mark";
 import { icon } from "./icons";
 import { listPageTpl } from "./list-page";
 import {
@@ -123,7 +125,7 @@ import {
   splitInterceptsOpen,
   splitState,
 } from "./split";
-import { liveTurnThreadRef } from "./working-dot";
+import { liveTurnOf } from "./working-dot";
 import { reportSessionSwitch } from "./browser-errors.ts";
 import { emptySelection, pruneSelection, selectionClick, type SessionSelection } from "./session-select";
 
@@ -226,7 +228,7 @@ let chatsPageQueryTimer: ReturnType<typeof setTimeout> | null = null;
 let chatsPageScope: string | null = null;
 let chatsPageQuery = "";
 let chatsPageStatus: ChatBrowseStatus = "active";
-let chatsPageSurface: "all" | "web" | "slack" = "all";
+let chatsPageSurface = "all";
 let chatsPageHost: HTMLElement | null = null;
 
 export function resetSessionsState(): void {
@@ -276,7 +278,7 @@ export function resetSessionsState(): void {
 }
 
 function projectSeedsForRecents() {
-  return [...sidebarProjectSeeds(contextsState.list, sessionsState.groupByActivity), ...personaSeeds()];
+  return sidebarProjectSeeds(contextsState.list, sessionsState.groupByActivity, personaSeeds());
 }
 
 function recentItemActivity(item: RecentItem): number {
@@ -334,7 +336,7 @@ export function defaultSessionTitle(s: CoreSession): string {
   if (surface === "web") return "Web chat";
   if (s.type === "channel") return channelLabel(s) ?? "Channel";
   if (s.type === "group") return groupDmText(s.channelName) ?? s.channelName?.trim() ?? "Group DM";
-  return surface === "slack" ? "Direct message" : "Untitled chat";
+  return surface === "chat" ? "Direct message" : "Untitled chat";
 }
 
 function channelLabel(s: CoreSession): string | null {
@@ -446,7 +448,7 @@ export function renderList(): void {
       ${
         !sessionsLoading && !sessionsNotice && visible.length === 0
           ? html`<div class="empty" style="padding:16px">
-              ${sessionsState.list.length ? "Slack conversations hidden." : "No conversations yet."}
+              ${sessionsState.list.length ? "Only web conversations are shown." : "No conversations yet."}
             </div>`
           : ""
       }
@@ -489,7 +491,7 @@ function recentItem(item: RecentItem, shownThreads: ReadonlySet<string>): Templa
   }
   const personaId = item.groupKind === "persona" ? item.scopeId.slice("persona:".length) : null;
   if (personaId) glyph = Bot;
-  let fallbackName = personaId ? "Persona" : "Project";
+  let fallbackName = personaId ? "Bot" : "Project";
   if (item.groupKind === "channel") fallbackName = "Channel";
   else if (item.groupKind === "group") fallbackName = "Group DM";
   const name = item.name ?? fallbackName;
@@ -501,7 +503,7 @@ function recentItem(item: RecentItem, shownThreads: ReadonlySet<string>): Templa
   return html`
     <section
       class="recent-project ${item.sessions.some(isActiveRow) ? "active" : ""}"
-      aria-label=${`${name} ${personaId ? "persona" : "project"}`}
+      aria-label=${`${name} ${personaId ? "bot" : "project"}`}
     >
       ${
         sessionsState.renamingId === menuKey
@@ -608,6 +610,18 @@ function toggleRecentProject(scopeId: string): void {
   renderList();
 }
 
+export function startTemporaryChat(): Conversation {
+  closeSidebarOnNarrowView();
+  const navigation = beginNavigation();
+  try {
+    const conv = mainConversation();
+    conv.newTemporaryChat();
+    return conv;
+  } finally {
+    if (endNavigation(navigation)) syncUrlFromState(null, "replace");
+  }
+}
+
 export function startNewChat(
   scopeId: string | null = null,
   name: string | null = null,
@@ -654,7 +668,7 @@ function personaMenuPopover(personaId: string): TemplateResult {
           viewPersona(personaId);
         }}
       >
-        ${icon(Bot, 15)}<span>View persona</span>
+        ${icon(Bot, 15)}<span>View bot</span>
       </button>
       ${
         personaEditable(personaId)
@@ -667,7 +681,7 @@ function personaMenuPopover(personaId: string): TemplateResult {
                 viewPersona(personaId, true);
               }}
             >
-              ${icon(Pencil, 15)}<span>Edit persona</span>
+              ${icon(Pencil, 15)}<span>Edit bot</span>
             </button>`
           : nothing
       }
@@ -891,13 +905,13 @@ export function drawChatsPage(): void {
             value: chatsPageSurface,
             ariaLabel: "Filter by surface",
             onSelect: (value) => {
-              chatsPageSurface = (value ?? "all") as typeof chatsPageSurface;
+              chatsPageSurface = value ?? "all";
               reloadChatsPage();
             },
             options: [
               { value: "all", label: "All surfaces" },
               { value: "web", label: "Web" },
-              { value: "slack", label: "Slack" },
+              ...(appState.me?.chatSurfaces ?? []).map(({ kind, label }) => ({ value: kind, label })),
             ],
           })}
         </div>
@@ -922,18 +936,17 @@ export const syncWorkingPulse = (el?: Element): void => {
 function liveThreads(): ReadonlySet<string> {
   const live = new Set<string>();
   for (const conv of allConversations()) {
-    const ref = liveTurnThreadRef({
-      mountedThreadRef: conv.state.threadRef,
-      isStreaming: Boolean(conv.state.agent?.state.isStreaming),
-      pendingSend: conv.state.pendingSend,
-    });
+    const ref = liveTurnOf(conv.state);
     if (ref) live.add(ref);
   }
   return live;
 }
 
+export const workingMark = (): TemplateResult =>
+  html`<span class="working-mark" ${ref(syncWorkingPulse)}>${workingWave()}</span>`;
+
 function statusMarks(ind: RowIndicators): TemplateResult {
-  return html`${ind.working ? html`<span class="working-mark" ${ref(syncWorkingPulse)}>${workingWave()}</span>` : nothing}${
+  return html`${ind.working ? workingMark() : nothing}${
     ind.awaiting ? html`<span class="awaiting-dot" aria-label="Waiting for your reply"></span>` : nothing
   }`;
 }
@@ -976,7 +989,7 @@ function isActiveRow(s: CoreSession): boolean {
 
 function chatPageRow(s: CoreSession): TemplateResult {
   const ind = rowIndicators(s, liveThreads());
-  const readOnly = surfaceOf(s) !== "slack" && !s.canContinue;
+  const readOnly = !repliesAsViewer(s) && !s.canContinue;
   const color = displaySessionColor(s.color);
   return html`
     <div class="list-row chat-row ${color ? "colored" : ""}" style=${color ? `--session-color:${color}` : nothing}>
@@ -994,7 +1007,7 @@ function chatPageRow(s: CoreSession): TemplateResult {
         >
         <span class="list-row-meta">
           ${unreadDot(s)} ${scopeChip(s.scopeId, s.channelName ?? null)}
-          ${surfaceOf(s) === "slack" ? html`<span class="surface surface-slack">${slackMark(13, true)}</span>` : nothing}
+          ${chatSurfaceMark(s, 13, "surface surface-mark")}
           ${readOnly ? html`<span class="ro-lock" ${tip("Read-only")}>${icon(Lock, 12)}</span>` : nothing}
           <span class="list-row-date">${listWhen(activityOf(s))}</span>
           <span class="chat-row-arrow" aria-hidden="true">${icon(ChevronRight, 16)}</span>
@@ -1134,15 +1147,18 @@ function armMidnightRefresh(): void {
 }
 
 function surfaceGlyph(s: CoreSession): TemplateResult | typeof nothing {
-  const surface = surfaceOf(s);
-  if (surface === "slack") return html`<span class="surface-glyph">${slackMark(12, true)}</span>`;
-  if (surface === "core") return html`<span class="surface-glyph">${icon(SquareTerminal, 12)}</span>`;
-  return nothing;
+  if (surfaceOf(s) === "core") return html`<span class="surface-glyph">${icon(SquareTerminal, 12)}</span>`;
+  return chatSurfaceMark(s, 12, "surface-glyph");
+}
+
+function personaRowGlyph(s: CoreSession): TemplateResult | typeof nothing {
+  if (!sessionsState.groupByActivity || !s.personaId) return nothing;
+  return html`<span class="surface-glyph" ${tip(personaName(s.personaId))}>${personaGlyph(s.personaId, 12)}</span>`;
 }
 
 function rowContext(s: CoreSession): string | null {
   let label = projectName(s.scopeId) ?? sharedContextLabel(s.scopeId, s.channelName ?? null);
-  if (surfaceOf(s) === "slack") label = s.type === "group" ? groupDmText(s.channelName) : channelLabel(s);
+  if (surfaceOf(s) === "chat") label = s.type === "group" ? groupDmText(s.channelName) : channelLabel(s);
   return label && label !== sessionTitle(s) ? label : null;
 }
 
@@ -1155,7 +1171,7 @@ function sessionRow(s: CoreSession, projectChild = false): TemplateResult {
   const untitledProjectChild = projectChild && !s.title?.trim();
   let title = sessionTitle(s);
   if (untitledProjectChild) title = surfaceOf(s) === "web" ? "Web chat" : "New chat";
-  const readOnly = surfaceOf(s) !== "slack" && !s.canContinue;
+  const readOnly = !repliesAsViewer(s) && !s.canContinue;
   const surface = surfaceOf(s);
   const context = projectChild ? null : rowContext(s);
   const ind = rowIndicators(s, liveThreads());
@@ -1169,7 +1185,7 @@ function sessionRow(s: CoreSession, projectChild = false): TemplateResult {
   }
   const ariaLabel = [
     title,
-    surface !== "web" ? surface : null,
+    chatSurfaceOf(s)?.label ?? (surface === "core" ? surface : null),
     context,
     working ? "agent is working" : null,
     s.awaitingInput ? "waiting for your reply" : null,
@@ -1241,7 +1257,7 @@ function sessionRow(s: CoreSession, projectChild = false): TemplateResult {
         }}
       >
         <div class="title" aria-live="polite">
-          ${statusMarks(ind)}${surfaceGlyph(s)}<span class="tl" dir="auto">${titleContent}</span
+          ${statusMarks(ind)}${surfaceGlyph(s)}${personaRowGlyph(s)}<span class="tl" dir="auto">${titleContent}</span
           >${backgroundChip(s, ind)}${context ? html`<span class="row-context" ${tip(context)}>${context}</span>` : nothing}${unreadDot(s)}
         </div>
       </a>
@@ -1894,7 +1910,7 @@ export function sessionsReady(): Promise<void> {
   return sessionsState.loaded ? Promise.resolve() : listReady;
 }
 
-function openConversationIds(): string[] {
+export function openConversationIds(): string[] {
   const opening = sessionsState.openingKey ? [sessionsState.openingKey] : [];
   return [...opening, ...allConversations().flatMap((conv) => (conv.state.sessionId ? [conv.state.sessionId] : []))];
 }
@@ -2205,7 +2221,10 @@ export async function openSessionInto(
     }
     return true;
   }
-  if (s.id === conv.state.sessionId && !transcriptPrefetch) return true;
+  if (s.id === conv.state.sessionId && !transcriptPrefetch) {
+    conv.catchUp();
+    return true;
+  }
   const started = Date.now();
 
   refreshSessionsOnOpen();

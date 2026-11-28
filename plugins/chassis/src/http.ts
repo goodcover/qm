@@ -5,7 +5,7 @@ import { gzip } from "node:zlib";
 
 const COMPRESS_MIN_BYTES = 1024;
 
-const ALB_IDLE_TIMEOUT_MS = 60_000;
+const ALB_IDLE_TIMEOUT_MS = 300_000;
 export const KEEP_ALIVE_TIMEOUT_MS = ALB_IDLE_TIMEOUT_MS + 5_000;
 
 type ConnectionState = {
@@ -17,6 +17,12 @@ type ConnectionState = {
   draining: boolean;
   pending?: { method: string; path: string; trace: string; startedAt: number };
 };
+
+export function destroyIfRequestFailed(req: IncomingMessage, res: ServerResponse, err: unknown): boolean {
+  if (err !== req.errored) return false;
+  res.destroy();
+  return true;
+}
 
 export function logUnansweredCloses(server: Server, label: string): void {
   const states = new WeakMap<Socket, ConnectionState>();
