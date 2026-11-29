@@ -38,7 +38,7 @@ ENV PATH="/opt/agent-venv/bin:${PATH}"
 ENV VIRTUAL_ENV=/opt/agent-venv
 
 COPY fly/tools/x-api /usr/local/bin/x-api
-RUN chmod +x /usr/local/bin/x-api
+RUN chmod 0755 /usr/local/bin/x-api
 
 RUN id -u user >/dev/null 2>&1 || useradd --create-home --user-group --shell /bin/bash user
 RUN chown -R user:user /opt/agent-venv \

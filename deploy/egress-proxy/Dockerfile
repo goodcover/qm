@@ -16,7 +16,7 @@ COPY plugins/chassis ./plugins/chassis
 COPY tsconfig.json ./
 RUN node --input-type=module -e "await import('./src/egress-authz-main.ts')"
 COPY deploy/egress-proxy/envoy.yaml deploy/egress-proxy/start.sh ./
-RUN chmod +x start.sh
+RUN chmod 0755 start.sh
 # A rejected config is a fleet-wide outage: start.sh kills the container when Envoy dies, so an
 # invalid envoy.yaml has to fail the build, not the deploy.
 RUN envoy --mode validate -c /app/envoy.yaml

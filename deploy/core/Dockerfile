@@ -52,7 +52,9 @@ ENV NODE_ENV=production
 ENV DATA_DIR=/data
 ARG GIT_SHA=
 ENV GIT_SHA=$GIT_SHA
-RUN mkdir -p /data && chown node:node /data
+RUN mkdir -p /data && chown node:node /data \
+  && chmod a+rx /app \
+  && find /app -mindepth 1 -maxdepth 1 ! -name node_modules -exec chmod -R a+rX {} +
 EXPOSE 8080 8000
 
 RUN apk add --no-cache util-linux

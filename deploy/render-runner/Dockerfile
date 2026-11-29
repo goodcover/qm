@@ -13,7 +13,7 @@ RUN ARCH="$(uname -m)" && case "$ARCH" in \
   && litestream version
 COPY start.mjs sqlite.mjs /opt/qm/
 WORKDIR /app
-RUN chown -R app:app /app
+RUN chown -R app:app /app && chmod -R a+rX /opt/qm
 ENV PORT=8080
 EXPOSE 8080
 ENTRYPOINT ["/sbin/tini", "--"]
