@@ -1013,18 +1013,36 @@ test("a scope's model change refreshes its pinned channel header without waiting
   try {
     assert.equal(f.core.modelChangeListeners.length, 1, "the plugin subscribes to core's model changes");
     f.core.headerPinScopes.add("channel:C1");
-    f.client.pinnedByChannel.set("C1", [
-      {
-        ts: "50.0",
-        user: "UBOT",
-        text: "Using Claude Sonnet 5 here. <https://claw.example.dev/contexts?scope=channel%3AC1|More settings>",
+    const header = {
+      ts: "50.0",
+      user: "UBOT",
+      text: "Using Claude Sonnet 5 here. <https://claw.example.dev/contexts?scope=channel%3AC1|More settings>",
+    };
+    const memberPin = { ...header, ts: "48.0", user: "U2" };
+    const botNote = { ...header, ts: "49.0", text: "Deployment notes" };
+    const otherChannelHeader = { ...header };
+    f.client.pinnedByChannel.set("C1", [memberPin, botNote, header]);
+    f.client.pinnedByChannel.set("C2", [otherChannelHeader]);
+    t.mock.method(
+      f.client.chat,
+      "update",
+      async ({ channel, ts, text }: { channel: string; ts: string; text: string }) => {
+        const pins = f.client.pinnedByChannel.get(channel);
+        const index = pins?.findIndex((pin) => pin.ts === ts) ?? -1;
+        if (!pins || index < 0) throw new Error("message_not_found");
+        pins[index] = { ...pins[index]!, text };
+        return { ok: true, ts };
       },
-    ]);
-    const updatePinnedHeader = t.mock.method(f.client.chat, "update", async () => ({ ok: true }));
+    );
     for (const listener of f.core.modelChangeListeners) withTenant(TENANT, () => listener("channel:C1"));
-    await waitFor(() => updatePinnedHeader.mock.callCount() > 0);
-    assert.equal(updatePinnedHeader.mock.callCount(), 1);
-    assert.equal(f.client.pinnedByChannel.get("C1")?.[0]?.ts, "50.0");
+    const readHeader = () => f.client.pinnedByChannel.get("C1")?.find((pin) => pin.ts === header.ts);
+    await waitFor(() => {
+      const updated = readHeader();
+      return Boolean(updated && updated !== header);
+    });
+    assert.equal(f.client.pinnedByChannel.get("C1")?.[0], memberPin);
+    assert.equal(f.client.pinnedByChannel.get("C1")?.[1], botNote);
+    assert.equal(f.client.pinnedByChannel.get("C2")?.[0], otherChannelHeader);
     assert.ok(f.core.headerPinChecks.includes("channel:C1"));
     for (const listener of f.core.modelChangeListeners)
       withTenant(TENANT, () => listener(personalScope("alice@example.com")));

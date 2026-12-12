@@ -110,7 +110,7 @@ function fixture() {
       },
     });
   };
-  return { state, submitted, ephemerals, updates, posts, click, getApproval: core.getApproval, rememberStale };
+  return { state, submitted, ephemerals, updates, posts, client, click, getApproval: core.getApproval, rememberStale };
 }
 
 test("a click resumes from the stored record, not from whatever the card registry last cached", async () => {
@@ -289,15 +289,35 @@ test("deny and allow hold the approval until the resumed turn completes, then re
   }
 });
 
-test("a silent approval resume completes without entering failure handling", async () => {
+test("a silent approval resume finalizes the card and retires the approval", async (t) => {
   const f = fixture();
   f.state.result = { status: "silent" };
   failureClause.mock.resetCalls();
+  const editCard = t.mock.method(f.client.chat, "update", async () => ({ ok: true }));
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  f.state.hold = () => {
+    started.resolve();
+    return finish.promise;
+  };
 
-  await f.click("U2", "hilo_allow_once");
-  assert.deepEqual(
-    f.submitted.map((turn) => turn.approval),
-    [{ requestId: "req-1", approved: true, scope: "once" }],
-  );
+  const click = f.click("U2");
+  try {
+    await Promise.race([started.promise, click]);
+    assert.deepEqual(
+      f.submitted.map((turn) => turn.approval),
+      [{ requestId: "req-1", approved: true, scope: "once" }],
+    );
+    assert.equal(editCard.mock.callCount(), 1, "only the working edit has finished while the turn is held");
+  } finally {
+    finish.resolve();
+    await click;
+  }
+
+  assert.equal(editCard.mock.callCount(), 2, "the card is finalized even without a reply");
   assert.equal(failureClause.mock.callCount(), 0);
+  f.state.fetchFails = true;
+  await f.click("U2");
+  assert.equal(f.getApproval.mock.callCount(), 2, "the silent approval is no longer busy");
+  assert.equal(f.submitted.length, 1, "a silent result retires the cached approval even during a core outage");
 });

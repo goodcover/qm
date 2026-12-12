@@ -23,5 +23,5 @@ a billable AWS image version and must only be used for an authorized image updat
 
 Keep Goodcover material under this layer. Use the upstream `update-qm` skill for
 source updates and preserve merge ancestry. Upstream release workflows are
-restricted to their upstream repository; GitHub Actions is disabled here until
-our CI is deliberately enabled. Review imported workflows before enabling it.
+restricted to their upstream repository. Review imported workflows before
+enabling them in the fork.
