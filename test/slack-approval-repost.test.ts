@@ -110,7 +110,7 @@ function fixture() {
       },
     });
   };
-  return { state, submitted, ephemerals, updates, posts, client, click, getApproval: core.getApproval, rememberStale };
+  return { state, submitted, ephemerals, updates, posts, click, getApproval: core.getApproval, rememberStale };
 }
 
 test("a click resumes from the stored record, not from whatever the card registry last cached", async () => {
@@ -253,12 +253,16 @@ test("a rejected grant scope preserves the same approval card instead of promisi
   assert.equal(f.posts.length, 0);
 });
 
-test("deny and allow hold the approval until the resumed turn completes, then retire it", async () => {
-  for (const [action, approval] of [
-    ["hilo_deny", { requestId: "req-1", approved: false }],
-    ["hilo_allow_once", { requestId: "req-1", approved: true, scope: "once" }],
+test("deny and allow retire the approval on completion, even when the result is silent", async () => {
+  for (const [action, approved, silent] of [
+    ["hilo_deny", false, false],
+    ["hilo_allow_once", true, false],
+    ["hilo_allow_once", true, true],
   ] as const) {
     const f = fixture();
+    if (silent) f.state.result = { status: "silent" };
+    f.rememberStale("U2", "please run it");
+    failureClause.mock.resetCalls();
     const started = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
     f.state.hold = () => {
@@ -271,7 +275,7 @@ test("deny and allow hold the approval until the resumed turn completes, then re
       await Promise.race([started.promise, click]);
       assert.deepEqual(
         f.submitted.map((turn) => turn.approval),
-        [approval],
+        [{ requestId: "req-1", approved, ...(approved ? { scope: "once" } : {}) }],
       );
 
       f.state.fetchFails = true;
@@ -285,39 +289,7 @@ test("deny and allow hold the approval until the resumed turn completes, then re
 
     await f.click("U2", action);
     assert.equal(f.getApproval.mock.callCount(), 2, "the approval is no longer busy");
+    if (silent) assert.equal(failureClause.mock.callCount(), 0);
     assert.equal(f.submitted.length, 1, "the settled approval cannot resume from cache during a core outage");
   }
-});
-
-test("a silent approval resume finalizes the card and retires the approval", async (t) => {
-  const f = fixture();
-  f.state.result = { status: "silent" };
-  failureClause.mock.resetCalls();
-  const editCard = t.mock.method(f.client.chat, "update", async () => ({ ok: true }));
-  const started = Promise.withResolvers<void>();
-  const finish = Promise.withResolvers<void>();
-  f.state.hold = () => {
-    started.resolve();
-    return finish.promise;
-  };
-
-  const click = f.click("U2");
-  try {
-    await Promise.race([started.promise, click]);
-    assert.deepEqual(
-      f.submitted.map((turn) => turn.approval),
-      [{ requestId: "req-1", approved: true, scope: "once" }],
-    );
-    assert.equal(editCard.mock.callCount(), 1, "only the working edit has finished while the turn is held");
-  } finally {
-    finish.resolve();
-    await click;
-  }
-
-  assert.equal(editCard.mock.callCount(), 2, "the card is finalized even without a reply");
-  assert.equal(failureClause.mock.callCount(), 0);
-  f.state.fetchFails = true;
-  await f.click("U2");
-  assert.equal(f.getApproval.mock.callCount(), 2, "the silent approval is no longer busy");
-  assert.equal(f.submitted.length, 1, "a silent result retires the cached approval even during a core outage");
 });

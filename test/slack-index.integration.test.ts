@@ -1020,29 +1020,18 @@ test("a scope's model change refreshes its pinned channel header without waiting
     };
     const memberPin = { ...header, ts: "48.0", user: "U2" };
     const botNote = { ...header, ts: "49.0", text: "Deployment notes" };
-    const otherChannelHeader = { ...header };
     f.client.pinnedByChannel.set("C1", [memberPin, botNote, header]);
-    f.client.pinnedByChannel.set("C2", [otherChannelHeader]);
-    t.mock.method(
-      f.client.chat,
-      "update",
-      async ({ channel, ts, text }: { channel: string; ts: string; text: string }) => {
-        const pins = f.client.pinnedByChannel.get(channel);
-        const index = pins?.findIndex((pin) => pin.ts === ts) ?? -1;
-        if (!pins || index < 0) throw new Error("message_not_found");
-        pins[index] = { ...pins[index]!, text };
-        return { ok: true, ts };
-      },
-    );
-    for (const listener of f.core.modelChangeListeners) withTenant(TENANT, () => listener("channel:C1"));
-    const readHeader = () => f.client.pinnedByChannel.get("C1")?.find((pin) => pin.ts === header.ts);
-    await waitFor(() => {
-      const updated = readHeader();
-      return Boolean(updated && updated !== header);
+    f.client.pinnedByChannel.set("C2", [header]);
+    const refreshedPins = new Set<string>();
+    t.mock.method(f.client.chat, "update", async ({ channel, ts }: { channel: string; ts: string }) => {
+      const pin = f.client.pinnedByChannel.get(channel)?.find((candidate) => candidate.ts === ts);
+      if (!pin) throw new Error("message_not_found");
+      refreshedPins.add(`${channel}:${pin.ts}`);
+      return { ok: true, ts };
     });
-    assert.equal(f.client.pinnedByChannel.get("C1")?.[0], memberPin);
-    assert.equal(f.client.pinnedByChannel.get("C1")?.[1], botNote);
-    assert.equal(f.client.pinnedByChannel.get("C2")?.[0], otherChannelHeader);
+    for (const listener of f.core.modelChangeListeners) withTenant(TENANT, () => listener("channel:C1"));
+    await waitFor(() => refreshedPins.size > 0);
+    assert.deepEqual(refreshedPins, new Set([`C1:${header.ts}`]));
     assert.ok(f.core.headerPinChecks.includes("channel:C1"));
     for (const listener of f.core.modelChangeListeners)
       withTenant(TENANT, () => listener(personalScope("alice@example.com")));
