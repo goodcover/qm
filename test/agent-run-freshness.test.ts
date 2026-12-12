@@ -208,7 +208,7 @@ test("prior-turn bootstrap reaches the model before the first prompt", async () 
 });
 
 test("ack emoji on a company Claude subscription token runs through Claude Code with that login", async (t) => {
-  const fake = await installFakeClaudeCode(() => ({ text: '{"emoji":"eyes"}' }));
+  const fake = await installFakeClaudeCode(() => ({ text: "eyes" }));
   t.after(fake.restore);
   const agent = createAgent({
     routes: createModelRoutes({
@@ -220,7 +220,7 @@ test("ack emoji on a company Claude subscription token runs through Claude Code 
   const direct: string[] = [];
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     direct.push((await ackRequest(input, init)).url);
-    return ackStream('{"emoji":"eyes"}');
+    return ackStream("eyes");
   }) as typeof globalThis.fetch;
   try {
     assert.equal(await agent.pickAckEmoji?.("ship it", ["eyes"]), "eyes");

@@ -2,7 +2,8 @@ import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { Agent } from "@earendil-works/pi-agent-core";
-import { api, makeCoreStreamFn, queueTurn, PENDING_APPROVAL_REASON } from "../src/core-bridge.ts";
+import { makeCoreStreamFn, queueTurn, PENDING_APPROVAL_REASON } from "../src/core-bridge.ts";
+import { api } from "../src/core-fetch.ts";
 
 const MODEL = { id: "m", api: "anthropic", provider: "anthropic" } as unknown as Model<Api>;
 
@@ -42,6 +43,7 @@ async function driveOutcome(): Promise<StreamOutcome> {
 }
 
 const realFetch = globalThis.fetch;
+(globalThis as { window?: unknown }).window = new EventTarget();
 afterEach(() => {
   globalThis.fetch = realFetch;
 });
@@ -75,6 +77,22 @@ test("a pending_approval turn is not an empty success — the stream errors with
   assert.equal(outcome.stopReason, "error");
   assert.equal(outcome.sendBlocked, "pending_approval");
   assert.equal(outcome.errorMessage, "Approve or deny the pending command to continue.");
+});
+
+test("a send refused because the chat's members changed is marked to go back to the composer", async () => {
+  const reason = "membership changed while this was sending; send it again";
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/turn") && init?.method === "POST") return Response.json({ status: "queued", runId: "r-1" });
+    if (url.includes("/api/runs/r-1"))
+      return Response.json({
+        status: "done",
+        result: { status: "refused", refusalKind: "project_version_changed", reason },
+      });
+    throw new Error(`unexpected fetch: ${url}`);
+  }) as typeof fetch;
+  const outcome = await driveOutcome();
+  assert.deepEqual([outcome.sendBlocked, outcome.errorMessage], ["resend", reason]);
 });
 
 test("a pending_approval turn without a reason still explains itself", async () => {

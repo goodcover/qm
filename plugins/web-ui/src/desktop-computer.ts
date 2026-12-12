@@ -9,6 +9,7 @@ type Result = {
 export type Desk = {
   call(args: unknown, clientId: string, deadline: number): Promise<Result>;
   stop?(clientId: string): Promise<unknown>;
+  name?(): Promise<string>;
 };
 type Claim = { runId: string; args: unknown; deadline: number };
 type Post = (path: string, body: unknown) => Promise<unknown>;
@@ -40,6 +41,32 @@ export function webClientSurface(): "desktop" | "browser" {
 export function desktopTurnId(): string | undefined {
   return desktop() ? windowId : undefined;
 }
+
+let machineName: string | undefined;
+let asking: Promise<void> | undefined;
+
+export function primeDesktopName(desk = desktop()): Promise<void> {
+  if (!desk?.name || machineName) return Promise.resolve();
+  asking ??= desk
+    .name()
+    .then(
+      (name) => {
+        machineName = name || undefined;
+      },
+      (error: unknown) => reportHandledError("desktop-computer", error),
+    )
+    .finally(() => {
+      asking = undefined;
+    });
+  return asking;
+}
+
+export function desktopTurnName(desk = desktop()): string | undefined {
+  if (!machineName) void primeDesktopName(desk);
+  return machineName;
+}
+
+void primeDesktopName();
 
 export async function answerDesktopCall(callId: string, post: Post, desk = desktop()): Promise<void> {
   if (!desk || claiming.has(callId) || running.has(callId)) return;
@@ -80,8 +107,21 @@ export function stopDesktopCall(callId: string, desk = desktop()): void {
   else if (claiming.has(callId)) stopped.add(callId);
 }
 
-export function handleDesktopSignal(ui: { callId?: string; stop?: boolean }, post: Post): void {
+export async function reportDesktopMachine(callId: string, post: Post, desk = desktop()): Promise<void> {
+  if (!desk) return;
+  await primeDesktopName(desk);
+  await post(`/api/desktop/calls/${encodeURIComponent(callId)}/claim`, {
+    desktopClientId: windowId,
+    ...(machineName ? { name: machineName } : {}),
+  }).catch(unlessGone);
+}
+
+export function handleDesktopSignal(ui: { callId?: string; stop?: boolean; list?: boolean }, post: Post): void {
   if (!ui.callId) return;
   if (ui.stop) return stopDesktopCall(ui.callId);
+  if (ui.list)
+    return void reportDesktopMachine(ui.callId, post).catch((error: unknown) =>
+      reportHandledError("desktop-computer", error),
+    );
   void answerDesktopCall(ui.callId, post).catch((error: unknown) => reportHandledError("desktop-computer", error));
 }

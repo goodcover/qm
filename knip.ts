@@ -36,14 +36,13 @@ export default {
         "scripts/tenant.ts",
         "superserve/templates/qm-agent.ts",
         "superserve/templates/verify-qm-agent.ts",
-        "docs/qa/resource-search-demo.mjs",
-        "src/deploy/vendor/devbar.js",
+        "apps-seed/*/server.mjs",
+        "apps-seed/*/public/app.js",
         "deploy/layers/goodcover/sandbox/microvm-runtime.mjs",
       ],
       paths: {
         "./agent.mjs": ["cli/templates/aws/microvm-agent/agent.mjs"],
       },
-      ignoreDependencies: ["yaml"],
     },
     desktop: {
       entry: [
@@ -53,6 +52,10 @@ export default {
         "test/**/*.test.mjs",
         "runtime.js",
         "runtime-preload.cjs",
+        "recorder.js",
+        "recorder-preload.cjs",
+        "pill.js",
+        "pill-preload.cjs",
         "permissions-preload.cjs",
         "test/**/*.electron.mjs",
       ],
@@ -67,11 +70,13 @@ export default {
     "plugins/web-ui": {
       entry: [
         "src/shared-session.ts",
+        "src/file-page.ts",
+        "src/shell.ts",
+        "src/sessions.ts",
         "src/lazy-katex.ts",
         "src/lazy-hljs.ts",
         "src/hljs-lang-stub.ts",
         "test/**/*.test.ts",
-        "src/app-devbar.ts",
         "src/inbox.ts",
         "src/context-model.ts",
         "src/assistant-sidebar.ts",
