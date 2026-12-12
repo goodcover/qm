@@ -626,18 +626,15 @@ test("isSurfaceHeaderMessage recognizes only the bot's own header shapes", () =>
   assert.ok(!isSurfaceHeaderMessage(undefined));
 });
 
-test("findHeaderPin picks only the bot's own pinned header message", () => {
+test("findHeaderPin selects the bot's own header among lookalikes and skips missing pin IDs", () => {
+  const header = "Using Claude Opus 4.8 here. <https://claw.acme.dev|More settings>";
   const items = [
-    { message: { ts: "1.0", user: "U0HUMAN", text: "Using X here." } },
+    { message: { ts: "1.0", user: "U0HUMAN", text: header } },
     { message: { ts: "2.0", user: "U0BOT", text: "team norms doc" } },
-    {
-      message: { ts: "3.0", user: "U0BOT", text: "Using Claude Opus 4.8 here. <https://claw.acme.dev|More settings>" },
-    },
+    { message: { user: "U0BOT", text: header } },
+    { message: { ts: "3.0", user: "U0BOT", text: header } },
   ];
-  assert.deepEqual(findHeaderPin(items, "U0BOT"), {
-    ts: "3.0",
-    text: "Using Claude Opus 4.8 here. <https://claw.acme.dev|More settings>",
-  });
+  assert.equal(findHeaderPin(items, "U0BOT")?.ts, "3.0");
   assert.equal(findHeaderPin(items, "U0OTHER"), undefined);
   assert.equal(findHeaderPin(undefined, "U0BOT"), undefined);
 });

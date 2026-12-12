@@ -1008,28 +1008,18 @@ test("a mention in a channel with no pinned header never creates one", async () 
   }
 });
 
-test("a scope's model change refreshes its pinned channel header without waiting for a message", async (t) => {
+test("a model change rechecks the affected channel's header policy without waiting for a message", async () => {
   const f = await fixture({ webUiPublicUrl: "https://claw.example.dev" });
   try {
     assert.equal(f.core.modelChangeListeners.length, 1, "the plugin subscribes to core's model changes");
     f.core.headerPinScopes.add("channel:C1");
-    f.client.pinnedByChannel.set("C1", [
-      {
-        ts: "50.0",
-        user: "UBOT",
-        text: "Using Claude Sonnet 5 here. <https://claw.example.dev/contexts?scope=channel%3AC1|More settings>",
-      },
-    ]);
-    const updatePinnedHeader = t.mock.method(f.client.chat, "update", async () => ({ ok: true }));
     for (const listener of f.core.modelChangeListeners) withTenant(TENANT, () => listener("channel:C1"));
-    await waitFor(() => updatePinnedHeader.mock.callCount() > 0);
-    assert.equal(updatePinnedHeader.mock.callCount(), 1);
-    assert.equal(f.client.pinnedByChannel.get("C1")?.[0]?.ts, "50.0");
-    assert.ok(f.core.headerPinChecks.includes("channel:C1"));
+    await waitFor(() => f.core.headerPinChecks.length > 0);
+    assert.deepEqual(f.core.headerPinChecks, ["channel:C1"]);
     for (const listener of f.core.modelChangeListeners)
       withTenant(TENANT, () => listener(personalScope("alice@example.com")));
     await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.deepEqual(f.client.topics, [], "a DM's topic settles on the person's next message, not on a push");
+    assert.deepEqual(f.core.headerPinChecks, ["channel:C1"], "personal changes do not recheck channel pin policy");
   } finally {
     await f.stop();
   }

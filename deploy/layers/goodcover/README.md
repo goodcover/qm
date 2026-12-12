@@ -42,8 +42,8 @@ python3 deploy/layers/goodcover/ops.py status
 python3 deploy/layers/goodcover/ops.py images
 ```
 
-The following explicitly reapplies the existing ops manifests and restarts the
-three app services. It requires an authorized, decrypted ops checkout:
+The following reapplies the existing ops manifests and restarts QM. It requires
+rollout approval and an authorized, decrypted ops checkout:
 
 ```sh
 python3 deploy/layers/goodcover/ops.py deploy
@@ -121,12 +121,11 @@ or token re-entry. Ops owns the release's immutable image pins and rollout recor
 ## Historical deployed baseline: Claude Code alongside Codex
 
 The instructions in this section describe the pre-0.1.15 deployed baseline.
-They are not configuration instructions for the current source. Production now
-runs 0.1.15-gc.1 on Pi; see [UPGRADE-0.1.15.md](UPGRADE-0.1.15.md). The 0.1.16
-source removes the Claude Code harness and the harness picker entirely; see
-[UPGRADE-0.1.16.md](UPGRADE-0.1.16.md).
+They are not configuration instructions for the current source. For the move to
+Pi and the removal of the harness picker, see [UPGRADE-0.1.15.md](UPGRADE-0.1.15.md)
+and [UPGRADE-0.1.16.md](UPGRADE-0.1.16.md).
 
-The deployed core already includes the Claude Code harness. Adding a token to
+At that baseline, core already included the Claude Code harness. Adding a token to
 Keychain does not automatically approve the harness or connect the credential
 to core. These are separate settings:
 
@@ -156,11 +155,20 @@ it when expired or revoked. The entry's ID is safe to keep in ops configuration.
 
 ## Upstream updates and CI
 
-Production runs 0.1.16-gc ([UPGRADE-0.1.16.md](UPGRADE-0.1.16.md)); ops holds the exact
-pins. The 0.1.19 source candidate is not deployed, and neither was 0.1.17. Moving production
-to 0.1.19 needs both [UPGRADE-0.1.17.md](UPGRADE-0.1.17.md) (single-service layout, configuration
-changes, the 0.1.16 database step) and [UPGRADE-0.1.19.md](UPGRADE-0.1.19.md). The version notes
-below are historical.
+Read the current ops image pins with `ops.py images`; the upgrade notes are
+historical. The managed Postgres upgrade check in [CI/CD](../../../.github/workflows/cicd.yml)
+pins the Goodcover 0.1.20 source in `QM_UPGRADE_FROM`. It checks synthetic Project,
+session, and grant migration as the restricted app login, including after restart.
+If the deployed version changes, reconcile the CI baseline before relying on the check.
+
+Passing CI does not qualify a release image or approve rollout. Rehearse the exact
+candidate image on an isolated database restore before production. For the
+Projects-to-Bots upgrade, first decide whether to move or retire any affected
+Monitor. Verify that outcome, authorization, provider access, and approvals as
+applicable. Keep the verified pre-upgrade backup; reverting the image alone does
+not undo schema migrations.
+
+### Historical source updates
 
 The historical 0.1.13 source merge retained Goodcover's Codex 0.156.1 and Claude Agent SDK
 0.3.280, Plain OAuth and MCP catalog support, model reasoning capabilities,
@@ -179,18 +187,15 @@ The historical GPT-6.1 Sol addition upgraded the native Codex harness, since rem
 The organization and personal defaults remain unchanged. Axios is pinned by the
 lockfile at 1.20.0 so Slack dependencies pass the production security audit.
 
-All three application services need source builds for this release, including the
-admin UI's new Lit dependencies. The AWS MicroVM agent and Dockerfile are unchanged
-from 0.1.12, so GC4 keeps sandbox version 4.0. Postgres 17 supports the new session
-status, history indexes, and spend-reporting migrations. Preserve a database backup
-before rollout; reverting service images does not reverse schema migrations.
+That release required builds of all three application services, including the
+admin UI's new Lit dependencies. The AWS MicroVM agent and Dockerfile were unchanged
+from 0.1.12, so GC4 kept sandbox version 4.0. Postgres 17 supported the new session
+status, history indexes, and spend-reporting migrations.
 
 `origin` points to `goodcover/qm`; `upstream` points to `yc-software/qm`. Only main
 was imported. Use the upstream `update-qm` skill for updates and preserve merge
 ancestry when landing sync PRs. Contributions upstream are optional and use the
 `upstream-pr` workflow to exclude private deployment material.
 
-GitHub Actions is disabled for this repository. The inherited release and package
-publishing jobs also require `github.repository == 'yc-software/qm'`. Review the
-remaining CI and publishing destinations before enabling Actions. This setup
-does not add credentials to GitHub or publish any images or packages.
+The inherited release and package publishing jobs require
+`github.repository == 'yc-software/qm'`; fork CI is not a publishing or deploy path.
