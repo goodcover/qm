@@ -1008,7 +1008,7 @@ test("a mention in a channel with no pinned header never creates one", async () 
   }
 });
 
-test("a scope's model change rechecks its channel header without waiting for a message", async () => {
+test("a scope's model change refreshes its pinned channel header without waiting for a message", async (t) => {
   const f = await fixture({ webUiPublicUrl: "https://claw.example.dev" });
   try {
     assert.equal(f.core.modelChangeListeners.length, 1, "the plugin subscribes to core's model changes");
@@ -1020,8 +1020,10 @@ test("a scope's model change rechecks its channel header without waiting for a m
         text: "Using Claude Sonnet 5 here. <https://claw.example.dev/contexts?scope=channel%3AC1|More settings>",
       },
     ]);
+    const updatePinnedHeader = t.mock.method(f.client.chat, "update", async () => ({ ok: true }));
     for (const listener of f.core.modelChangeListeners) withTenant(TENANT, () => listener("channel:C1"));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitFor(() => updatePinnedHeader.mock.callCount() > 0);
+    assert.equal(updatePinnedHeader.mock.callCount(), 1);
     assert.equal(f.client.pinnedByChannel.get("C1")?.[0]?.ts, "50.0");
     assert.ok(f.core.headerPinChecks.includes("channel:C1"));
     for (const listener of f.core.modelChangeListeners)
