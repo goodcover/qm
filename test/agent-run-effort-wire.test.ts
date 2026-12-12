@@ -20,6 +20,7 @@ for (const [modelId, upper, allowed, off, minimal] of [
   ["gpt-6-luna", "max", ["none", "low", "medium", "high", "xhigh", "max"], "none", "low"],
   ["gpt-6-astra", "max", ["low", "medium", "high", "xhigh", "max"], "low", "low"],
   ["gpt-6-astra-ultrafast", "max", ["low", "medium", "high", "xhigh", "max"], "low", "low"],
+  ["gpt-6.3-astra", "max", ["low", "medium", "high", "xhigh", "max"], "low", "low"],
 ] as const) {
   test(`Pi sends supported reasoning through HTTP for ${modelId}`, async (t) => {
     const bodies: Array<{
