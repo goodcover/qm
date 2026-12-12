@@ -47,6 +47,7 @@ echo "Installing upgrade baseline $base"
 (cd "$worktree" && npm ci --ignore-scripts --no-audit --no-fund && npm run build:connector-sdk) >/dev/null
 
 migrate "$base" "$worktree" "$DATABASE_URL"
+DATABASE_URL="$DATABASE_URL" node "$root/scripts/check-upgrade-project.mjs" seed
 DATABASE_URL="$DATABASE_URL" node "$root/scripts/seed-upgrade-rows.mjs"
 echo "Handing the $base objects to the app login, as an install by that login would leave them"
 node --input-type=module -e '
@@ -57,5 +58,7 @@ node --input-type=module -e '
   await client.query(`REASSIGN OWNED BY CURRENT_USER TO ${client.escapeIdentifier(role)}`);
   await client.end();'
 migrate "this checkout" "$root" "$QM_UPGRADE_APP_URL"
+DATABASE_URL="$QM_UPGRADE_APP_URL" node "$root/scripts/check-upgrade-project.mjs" check
 migrate "this checkout (restart)" "$root" "$QM_UPGRADE_APP_URL"
+DATABASE_URL="$QM_UPGRADE_APP_URL" node "$root/scripts/check-upgrade-project.mjs" check
 echo "Upgrade from $base applied cleanly."
