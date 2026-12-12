@@ -16,8 +16,11 @@ fi
 worktree=$(mktemp -d)
 cleanup() { git worktree remove --force "$worktree" >/dev/null 2>&1 || rm -rf "$worktree"; }
 trap cleanup EXIT
-git rev-parse --verify --quiet "refs/tags/$base" >/dev/null || git fetch --quiet --depth 1 origin "refs/tags/$base:refs/tags/$base"
-git worktree add --quiet --detach "$worktree" "$base"
+if ! base_commit=$(git rev-parse --verify --quiet --end-of-options "$base^{commit}"); then
+  git fetch --quiet --no-tags --depth 1 -- origin "$base"
+  base_commit=$(git rev-parse --verify "FETCH_HEAD^{commit}")
+fi
+git worktree add --quiet --detach "$worktree" "$base_commit"
 
 secret() { node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("base64url"))'; }
 secrets=()
@@ -40,7 +43,7 @@ migrate() {
   fi
 }
 
-echo "Installing published release $base"
+echo "Installing upgrade baseline $base"
 (cd "$worktree" && npm ci --ignore-scripts --no-audit --no-fund && npm run build:connector-sdk) >/dev/null
 
 migrate "$base" "$worktree" "$DATABASE_URL"
