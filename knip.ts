@@ -21,6 +21,7 @@ export default {
         "scripts/aws-litestream-smoke.ts",
         "scripts/e2b-live-smoke.mjs",
         "scripts/seed-upgrade-rows.mjs",
+        "scripts/check-upgrade-project.mjs",
         "scripts/modal-live-smoke.mjs",
         "scripts/dev/cli.ts",
         "scripts/dev/supervisor/main.ts",
