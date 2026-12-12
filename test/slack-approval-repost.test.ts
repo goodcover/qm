@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { createApprovals } from "../src/slack/approvals.ts";
+import { mock, test } from "node:test";
+import * as failureCopy from "../src/core/failure-copy.ts";
 import { createTurnFlow } from "../src/surfaces/turn-flow.ts";
 import { createThreadTracker } from "../src/slack/lib.ts";
 import type { SlackCoreClient } from "../src/api/slack-core-client.ts";
 import type { TurnResult } from "../src/types.ts";
+
+const failureClause = mock.fn(failureCopy.userFacingFailureClause);
+mock.module("../src/core/failure-copy.ts", {
+  namedExports: { ...failureCopy, userFacingFailureClause: failureClause },
+});
+const { createApprovals } = await import("../src/slack/approvals.ts");
 
 type ActionHandler = (args: any) => Promise<void>;
 
@@ -14,7 +20,7 @@ function fixture() {
   const state: {
     stored: { requesterId: string; text: string; threadRef?: string } | null;
     result: TurnResult;
-    hold: Promise<void> | null;
+    hold: (() => Promise<void>) | null;
     fetchFails: boolean;
   } = {
     stored: { requesterId: "U2", text: "please run it" },
@@ -25,13 +31,13 @@ function fixture() {
   const core = {
     submitTurn: async (body: any) => {
       submitted.push(body);
-      if (state.hold) await state.hold;
+      if (state.hold) await state.hold();
       return state.result;
     },
     waitRun: async () => null,
     ackRunDelivery: async () => {},
     reportRunEditRef: async () => {},
-    getApproval: async () => {
+    getApproval: mock.fn(async () => {
       if (state.fetchFails) throw new Error("core unreachable");
       return state.stored
         ? {
@@ -51,20 +57,22 @@ function fixture() {
             },
           }
         : null;
-    },
-  } as unknown as SlackCoreClient;
-  const flow = createTurnFlow(core, "slack");
+    }),
+  };
+  const slackCore = core as unknown as SlackCoreClient;
+  const flow = createTurnFlow(slackCore, "slack");
   const directory = {
     classifyActor: async (_client: any, userId: string) => ({ externalId: userId, displayName: userId }),
     classifyUserCached: async (_client: any, userId: string) => ({ actor: { externalId: userId } }),
   } as never;
-  const approvals = createApprovals({ core, flow, directory, threads: createThreadTracker() });
+  const approvals = createApprovals({ core: slackCore, flow, directory, threads: createThreadTracker() });
   const handlers: Array<{ pattern: RegExp; handler: ActionHandler }> = [];
   approvals.registerActions({ action: (pattern, handler) => void handlers.push({ pattern, handler }) });
   const ephemerals: any[] = [];
   const updates: any[] = [];
   const client = {
     chat: {
+      delete: async () => ({ ok: true }),
       update: async (body: any) => {
         updates.push(body);
         return { ok: true };
@@ -102,7 +110,7 @@ function fixture() {
       },
     });
   };
-  return { state, submitted, ephemerals, updates, posts, click, rememberStale };
+  return { state, submitted, ephemerals, updates, posts, click, getApproval: core.getApproval, rememberStale };
 }
 
 test("a click resumes from the stored record, not from whatever the card registry last cached", async () => {
@@ -120,20 +128,25 @@ test("a click resumes from the stored record, not from whatever the card registr
   assert.equal(f.submitted[0].approval.approved, true);
 });
 
-test("a click on a card whose record is already consumed reports expiry instead of submitting a doomed turn", async () => {
+test("a click on an already-consumed approval cannot submit another turn", async () => {
   const f = fixture();
   f.state.stored = null;
   f.rememberStale("U1", "please run it");
 
   await f.click("U1");
   assert.equal(f.submitted.length, 0);
-  assert.match(String(f.updates[0]?.text ?? ""), /approval request expired/);
+
+  f.state.fetchFails = true;
+  await f.click("U1");
+  assert.equal(f.getApproval.mock.callCount(), 2);
+  assert.equal(f.submitted.length, 0, "a consumed approval cannot be recovered from stale cache");
 });
 
 test("a second click while the approved turn is still running says still-working, never expired", async () => {
   const f = fixture();
   let release!: () => void;
-  f.state.hold = new Promise<void>((resolve) => (release = resolve));
+  const held = new Promise<void>((resolve) => (release = resolve));
+  f.state.hold = () => held;
 
   const firstClick = f.click("U2");
   await new Promise((resolve) => setImmediate(resolve));
@@ -240,56 +253,51 @@ test("a rejected grant scope preserves the same approval card instead of promisi
   assert.equal(f.posts.length, 0);
 });
 
-test("a deny click replaces the buttons before the resumed turn runs, then records who denied", async () => {
-  const f = fixture();
-  let release!: () => void;
-  f.state.hold = new Promise<void>((resolve) => (release = resolve));
-  f.state.result = { status: "ok", reply: "Understood, I won't run it." };
+test("deny and allow hold the approval until the resumed turn completes, then retire it", async () => {
+  for (const [action, approval] of [
+    ["hilo_deny", { requestId: "req-1", approved: false }],
+    ["hilo_allow_once", { requestId: "req-1", approved: true, scope: "once" }],
+  ] as const) {
+    const f = fixture();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    f.state.hold = () => {
+      started.resolve();
+      return finish.promise;
+    };
 
-  const clicked = f.click("U2", "hilo_deny");
-  for (let i = 0; i < 20 && !f.submitted.length; i++) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(f.submitted.length, 1, "the resumed turn is in flight");
-  assert.equal(f.updates.length, 1, "the card was rewritten before the turn finished");
-  assert.match(String(f.updates[0].text), /^:hourglass_flowing_sand: Denying · `rm -rf \/tmp\/x`…$/);
-  assert.equal(JSON.stringify(f.updates[0].blocks).includes("hilo_"), false, "no buttons remain to click again");
+    const click = f.click("U2", action);
+    try {
+      await Promise.race([started.promise, click]);
+      assert.deepEqual(
+        f.submitted.map((turn) => turn.approval),
+        [approval],
+      );
 
-  release();
-  await clicked;
-  const final = f.updates.at(-1);
-  assert.match(String(final.text), /^Denied by <@U2> · `rm -rf \/tmp\/x` · <!date\^\d+\^/);
-  assert.equal(JSON.stringify(final.blocks).includes("hilo_"), false);
-  assert.equal(f.ephemerals.length, 0);
+      f.state.fetchFails = true;
+      await f.click("U2", action);
+      assert.equal(f.getApproval.mock.callCount(), 1, "a duplicate click cannot recheck a busy approval");
+      assert.equal(f.submitted.length, 1);
+    } finally {
+      finish.resolve();
+      await click;
+    }
+
+    await f.click("U2", action);
+    assert.equal(f.getApproval.mock.callCount(), 2, "the approval is no longer busy");
+    assert.equal(f.submitted.length, 1, "the settled approval cannot resume from cache during a core outage");
+  }
 });
 
-test("an allow click shows who allowed it while running and keeps that record under the reply", async () => {
-  const f = fixture();
-  let release!: () => void;
-  f.state.hold = new Promise<void>((resolve) => (release = resolve));
-  f.state.result = { status: "ok", reply: "Removed it." };
-
-  const clicked = f.click("U2", "hilo_allow_once");
-  for (let i = 0; i < 20 && !f.submitted.length; i++) await new Promise((resolve) => setImmediate(resolve));
-  assert.match(
-    String(f.updates[0]?.text),
-    /^:hourglass_flowing_sand: Allowed once by <@U2> · `rm -rf \/tmp\/x` — running…$/,
-  );
-  assert.equal(JSON.stringify(f.updates[0].blocks).includes("hilo_"), false);
-
-  release();
-  await clicked;
-  const final = f.updates.at(-1);
-  assert.equal(final.text, "Removed it.");
-  const decision = final.blocks.at(-1);
-  assert.equal(decision.type, "section");
-  assert.match(decision.text.text, /^:white_check_mark: Allowed once by <@U2> · `rm -rf \/tmp\/x` · /);
-});
-
-test("an allowed channel turn that answered through its own post settles the card without a failure note", async () => {
+test("a silent approval resume completes without entering failure handling", async () => {
   const f = fixture();
   f.state.result = { status: "silent" };
+  failureClause.mock.resetCalls();
 
   await f.click("U2", "hilo_allow_once");
-  const final = f.updates.at(-1);
-  assert.match(String(final.text), /^:white_check_mark: Allowed once by <@U2> · `rm -rf \/tmp\/x` · /);
-  assert.doesNotMatch(JSON.stringify(final), /can't continue/);
+  assert.deepEqual(
+    f.submitted.map((turn) => turn.approval),
+    [{ requestId: "req-1", approved: true, scope: "once" }],
+  );
+  assert.equal(failureClause.mock.callCount(), 0);
 });

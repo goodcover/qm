@@ -1,4 +1,4 @@
-import { test, before } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createPostgresDeliveryStore } from "../src/delivery/postgres-delivery-store.ts";
 import { currentTenant, withTenant } from "../src/tenants/context.ts";
@@ -7,20 +7,12 @@ import {
   exerciseDeliveryExpiry,
   exerciseDeliveryExpiryRevive,
   exerciseDeliveryFail,
+  exerciseDeliveryPosted,
   exerciseDeliveryStore,
 } from "./delivery-store-contract.ts";
 
 const URL = process.env.DATABASE_URL;
 const skip = URL ? false : "set DATABASE_URL (a Postgres) to run the Postgres delivery-store tests";
-
-before(async () => {
-  if (!URL) return;
-  const pg = (await import("pg")).default;
-  const p = new pg.Pool({ connectionString: URL });
-  await p.query("DROP TABLE IF EXISTS qm_schema_migrations CASCADE");
-  await p.query("DROP TABLE IF EXISTS deliveries CASCADE");
-  await p.end();
-});
 
 test("pg delivery store: idempotent enqueue, pending-by-type, ack, get", { skip }, async () => {
   await exerciseDeliveryStore(createPostgresDeliveryStore(URL!));
@@ -112,6 +104,14 @@ test("pg delivery store: one target's same-millisecond rows are claimed in creat
   for (let rows; (rows = await store.claimDue("webhook", 60_000)).length;) for (const d of rows) await send(d);
   assert.deepEqual(new Set([...sent.values()].map(String)), new Set(["first,second"]));
 });
+
+test(
+  "pg delivery store: a delivery is found by the message it posted, with the app its destination named",
+  { skip },
+  async () => {
+    await exerciseDeliveryPosted(createPostgresDeliveryStore(URL!));
+  },
+);
 
 test("pg delivery store: undelivered rows expire after the TTL instead of clogging the queue", { skip }, async () => {
   await exerciseDeliveryExpiry((opts) => createPostgresDeliveryStore(URL!, opts));

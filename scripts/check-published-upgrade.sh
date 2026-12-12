@@ -16,8 +16,11 @@ fi
 worktree=$(mktemp -d)
 cleanup() { git worktree remove --force "$worktree" >/dev/null 2>&1 || rm -rf "$worktree"; }
 trap cleanup EXIT
-git rev-parse --verify --quiet "refs/tags/$base" >/dev/null || git fetch --quiet --depth 1 origin "refs/tags/$base:refs/tags/$base"
-git worktree add --quiet --detach "$worktree" "$base"
+if ! base_commit=$(git rev-parse --verify --quiet --end-of-options "$base^{commit}"); then
+  git fetch --quiet --no-tags --depth 1 -- origin "$base"
+  base_commit=$(git rev-parse --verify "FETCH_HEAD^{commit}")
+fi
+git worktree add --quiet --detach "$worktree" "$base_commit"
 
 secret() { node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("base64url"))'; }
 secrets=()
@@ -40,10 +43,11 @@ migrate() {
   fi
 }
 
-echo "Installing published release $base"
+echo "Installing upgrade baseline $base"
 (cd "$worktree" && npm ci --ignore-scripts --no-audit --no-fund && npm run build:connector-sdk) >/dev/null
 
 migrate "$base" "$worktree" "$DATABASE_URL"
+DATABASE_URL="$DATABASE_URL" node "$root/scripts/check-upgrade-project.mjs" seed
 DATABASE_URL="$DATABASE_URL" node "$root/scripts/seed-upgrade-rows.mjs"
 echo "Handing the $base objects to the app login, as an install by that login would leave them"
 node --input-type=module -e '
@@ -54,5 +58,7 @@ node --input-type=module -e '
   await client.query(`REASSIGN OWNED BY CURRENT_USER TO ${client.escapeIdentifier(role)}`);
   await client.end();'
 migrate "this checkout" "$root" "$QM_UPGRADE_APP_URL"
+DATABASE_URL="$QM_UPGRADE_APP_URL" node "$root/scripts/check-upgrade-project.mjs" check
 migrate "this checkout (restart)" "$root" "$QM_UPGRADE_APP_URL"
+DATABASE_URL="$QM_UPGRADE_APP_URL" node "$root/scripts/check-upgrade-project.mjs" check
 echo "Upgrade from $base applied cleanly."

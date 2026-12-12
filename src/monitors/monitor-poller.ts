@@ -49,6 +49,8 @@ export interface MonitorPollerDeps {
   run: (req: TurnRequest) => Promise<TurnResult>;
   directory?: TriggerDeps["directory"];
   currentScopeMembers?: CurrentScopeMembers;
+  managedGroups?: TriggerDeps["managedGroups"];
+  personas?: TriggerDeps["personas"];
   sessions?: TriggerDeps["sessions"];
   resolveRecipient?: TriggerDeps["resolveRecipient"];
   now?: () => number;
@@ -152,6 +154,8 @@ export function createMonitorPoller(deps: MonitorPollerDeps): MonitorPoller {
     run: deps.run,
     ...(deps.directory ? { directory: deps.directory } : {}),
     ...(deps.currentScopeMembers ? { currentScopeMembers: deps.currentScopeMembers } : {}),
+    ...(deps.managedGroups ? { managedGroups: deps.managedGroups } : {}),
+    ...(deps.personas ? { personas: deps.personas } : {}),
     ...(deps.sessions ? { sessions: deps.sessions } : {}),
     ...(deps.resolveRecipient ? { resolveRecipient: deps.resolveRecipient } : {}),
   };
@@ -180,10 +184,12 @@ export function createMonitorPoller(deps: MonitorPollerDeps): MonitorPoller {
     });
   }
 
-  async function reportLost(m: Monitor): Promise<void> {
+  async function reportLost(m: Monitor): Promise<boolean> {
     const outcome = await fire(m, `monitor:${m.id}:lost`, renderEvent(m, m.tail ?? "", { kind: "lost" }));
+    if (outcome.inFlight) return false;
     if (!outcome.authzFailed && outcome.note) await deps.monitors.recordError(m.id, outcome.note);
     await deps.monitors.setEnabled(m.id, false);
+    return true;
   }
 
   async function stillLive(m: Monitor): Promise<boolean> {
@@ -202,8 +208,7 @@ export function createMonitorPoller(deps: MonitorPollerDeps): MonitorPoller {
       });
     } catch (e) {
       if (e instanceof ProcessSessionGoneError) {
-        await reportLost(m);
-        return true;
+        return reportLost(m);
       }
       await deps.monitors.recordError(m.id, errMessage(e));
       return false;
@@ -233,6 +238,7 @@ export function createMonitorPoller(deps: MonitorPollerDeps): MonitorPoller {
           `monitor:${m.id}:quiet:${quietSince}`,
           renderEvent(m, raw.slice(-MAX_TAIL_CHARS), { kind: "quiet", quietMins }),
         );
+        if (outcome.inFlight) return false;
         if (outcome.authzFailed) {
           await deps.monitors.setEnabled(m.id, false);
           return true;
@@ -260,6 +266,7 @@ export function createMonitorPoller(deps: MonitorPollerDeps): MonitorPoller {
       fireKey = `monitor:${m.id}:expired`;
     }
     const outcome = await fire(m, fireKey, renderEvent(m, events, ev), true);
+    if (outcome.inFlight) return false;
     if (outcome.authzFailed) {
       await deps.monitors.setEnabled(m.id, false);
       return true;
@@ -287,8 +294,7 @@ export function createMonitorPoller(deps: MonitorPollerDeps): MonitorPoller {
   ): Promise<number> {
     const rec = await deps.processes.get(m.processId);
     if (!rec?.sandboxId) {
-      await reportLost(m);
-      return 1;
+      return (await reportLost(m)) ? 1 : 0;
     }
     try {
       await assertBotMayUseComputer(

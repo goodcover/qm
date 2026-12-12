@@ -6,16 +6,11 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { appView, createApp } from "../src/api/app.ts";
 import { createServer } from "../src/api/server.ts";
-import { createDeployStore, WITHDRAW_LOANS_MIGRATION, type PublishedApp } from "../src/deploy/deploy-store.ts";
-import { APP_TABLES } from "../src/deploy/page-views.ts";
-import { createPostgresMapFactory } from "../src/persistence/durable-map.ts";
-import { createPgPool } from "../src/persistence/pg-pool.ts";
-import { createPostgresAuditLog } from "../src/admin/postgres-audit-log.ts";
-import { testTenant } from "./support/test-tenant.ts";
+import { createDeployStore } from "../src/deploy/deploy-store.ts";
 import { createDeployService } from "../src/deploy/deploy-service.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
-import { personalScope, scopeId, type ScopeId } from "../src/types.ts";
+import { personalScope, scopeId } from "../src/types.ts";
 import {
   CONTROL_PLANE_AUD,
   CREDENTIAL_BROKER_AUD,
@@ -27,6 +22,7 @@ import { singleProcessDeps } from "./support/single-process.ts";
 import { createPostgresSessionStore } from "../src/sessions/postgres-session-store.ts";
 import { createPostgresDirectoryStore } from "../src/directory/postgres-directory-store.ts";
 import { testDatabaseUrl, testMap, testDeployBackings } from "./support/test-database.ts";
+import { testTenant } from "./support/test-tenant.ts";
 import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 import { liveRunClaims, liveRunStore } from "./support/live-run.ts";
@@ -102,9 +98,13 @@ async function agent(t: { after: (fn: () => Promise<void>) => void }) {
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const call = async (path: string, token: string, body: unknown, headers: Record<string, string> = {}) => {
     const res = await fetch(`http://localhost:${port}${path}`, {
-      method: "POST",
-      headers: { "x-agent-capability": token, "content-type": "application/json", ...headers },
-      body: JSON.stringify(body),
+      method: body === undefined ? "GET" : "POST",
+      headers: {
+        "x-agent-capability": token,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...headers,
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     return { status: res.status, json: (await res.json()) as Record<string, unknown> };
   };
@@ -127,6 +127,7 @@ async function agent(t: { after: (fn: () => Promise<void>) => void }) {
         {
           actorId,
           scopeId: personalScope(actorId),
+          audienceScopeId: personalScope(actorId),
           aud: CONTROL_PLANE_AUD,
           ...liveRunClaims(actorId),
           sessionId: "dm:live",
@@ -243,8 +244,36 @@ test("public apps cannot borrow connectors", async (t) => {
   await h.app.setAppPublic(h.d.id, true, publisher);
   assert.match(String((await h.lend(PUBLISHER, ["slack.com"])).json.message), /public app cannot borrow/);
   await h.app.setAppPublic(h.d.id, false, publisher);
+  assert.equal(await h.app.canSetAppPublic(h.d.id, { createdBy: PUBLISHER }), true);
   await h.lend(PUBLISHER, ["slack.com"]);
+  assert.equal(await h.app.canSetAppPublic(h.d.id, { createdBy: PUBLISHER }), false);
   await assert.rejects(h.app.setAppPublic(h.d.id, true, publisher), /cannot be public/);
+});
+
+test("a guest in the room blocks a public-link change before it is stored", async (t) => {
+  const h = await agent(t);
+  await h.app.setAppPublic(h.d.id, true, { createdBy: PUBLISHER, signOff: async () => true });
+  const people = [
+    { principalId: PUBLISHER, displayName: "Publisher", type: "internal" as const },
+    { principalId: "guest@ext.test", displayName: "Guest", type: "guest" as const },
+  ];
+  await h.app.upsertDirectory(people);
+  await h.app.upsertChannels(
+    [{ channelId: "C1", name: "eng", isPrivate: true }],
+    people.map(({ principalId }) => ({ channelId: "C1", principalId })),
+  );
+  const room = scopeId("channel", "C1");
+  const path = `/v1/shares/deploy/${h.d.id}`;
+  const refused = await h.control(path, { public: false }, { scopeId: room, audienceScopeId: room }, PUBLISHER, true);
+  assert.deepEqual([refused.status, refused.json.error], [403, "internal_audience_required"]);
+  assert.equal((await h.app.getApp(h.d.id))?.public, true);
+  const scopeRefused = await h.control(
+    `/v1/scope-labels?scope=${encodeURIComponent(scopeId("personal", PUBLISHER))}`,
+    undefined,
+    { scopeId: room, audienceScopeId: room },
+    PUBLISHER,
+  );
+  assert.deepEqual([scopeRefused.status, scopeRefused.json.error], [403, "internal_audience_required"]);
 });
 
 test("a new running version from anyone but the publisher withdraws the loan", async (t) => {
@@ -310,28 +339,4 @@ test("while the app borrows connectors, only the publisher can share it", async 
   await share(PUBLISHER);
   await lend([]);
   await share(CO_MANAGER);
-});
-
-test("an upgrade withdraws loans on apps outside their publisher's library", async () => {
-  const url = testDatabaseUrl();
-  const apps = createPostgresMapFactory(url).map<PublishedApp>("deployments", undefined, APP_TABLES);
-  const lent = (id: string, owner: string) =>
-    ({
-      id,
-      createdBy: PUBLISHER,
-      ownerScopeId: `personal:${owner}` as ScopeId,
-      connectors: ["slack.com"],
-    }) as PublishedApp;
-  await apps.put("kept", lent("kept", PUBLISHER));
-  await apps.put("moved", lent("moved", CO_MANAGER));
-  const audit = createPostgresAuditLog(url);
-  await audit.events(testTenant);
-  const pg = createPgPool(url);
-  await pg.migrate(WITHDRAW_LOANS_MIGRATION).finally(() => pg.close());
-  assert.deepEqual((await apps.get("kept"))?.connectors, ["slack.com"]);
-  assert.equal((await apps.get("moved"))?.connectors, undefined);
-  assert.deepEqual(
-    (await audit.events(testTenant)).map((e) => e.resource),
-    ["deployment:moved"],
-  );
 });

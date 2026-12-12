@@ -1,5 +1,6 @@
 import { LitElement, html, nothing } from "lit";
-import { api, withBase, type CoreAttachment } from "./core-bridge";
+import { type CoreAttachment } from "./core-bridge";
+import { api, withBase } from "./core-fetch";
 import { embeddedComposer } from "./embedded-composer";
 import type { MentionRow } from "./emoji-completion";
 import { reportHandledError } from "./browser-errors.ts";
@@ -187,6 +188,7 @@ export class SlackReply extends LitElement {
       return html`<div class="slack-reply-box">
         ${embeddedComposer(`slack-reply:${this.sessionId}`, {
           prepareSubmit: this.submit,
+          runtimeAccount: "company",
           slack: {
             label: this.label || "yourself",
             mentions: this.mentions,
