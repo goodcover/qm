@@ -21,7 +21,7 @@ import {
   type CredentialPathSpec,
 } from "../credentials/resident-paths.ts";
 import { runAbortable } from "./exec-kill.ts";
-import { visibleNotInstalled, visibleTools } from "./sandbox.ts";
+import { visibleTools } from "./sandbox.ts";
 import { sandboxScopeName } from "./exec-sandbox-base.ts";
 import {
   E2bCommandLostError,
@@ -69,8 +69,6 @@ export interface StoredE2bSandbox extends SnapshotBookkeeping {
   recoveryError?: string;
   createdAtMs: number;
 }
-
-export const E2B_TEMPLATE_TOOLS = ["wget", "unzip", "gh", "aws", "x-api", "postgres", "chromium"];
 
 export interface E2bSandboxOptions extends BlobStagingOptions {
   imageFor?: ImageFor;
@@ -290,9 +288,6 @@ export function createE2bSandbox(opts: E2bSandboxOptions): Sandbox {
       runtimes: ["Node", "Python 3"],
       get tools() {
         return visibleTools(["git", "curl", "jq", "tar", "python3", ...(opts.extraTools ?? [])]);
-      },
-      get notInstalled() {
-        return visibleNotInstalled(["gh", "aws", "gcloud", "kubectl", "flyctl", "glab"], opts.extraTools ?? []);
       },
       get cpus() {
         return observed.cpus;
