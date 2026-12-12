@@ -8,7 +8,7 @@ import type { TurnResult } from "../src/types.ts";
 
 type ActionHandler = (args: any) => Promise<void>;
 
-function fixture(results: { submit: TurnResult; wait: TurnResult | null }) {
+function fixture(results: { submit: TurnResult; wait: TurnResult | null }, surfaceTools = false) {
   const pinnedDuringWait: boolean[] = [];
   const events: string[] = [];
   const core = {
@@ -18,7 +18,7 @@ function fixture(results: { submit: TurnResult; wait: TurnResult | null }) {
       return results.wait;
     },
     ackRunDelivery: async (runId: string) => void events.push(`ack:${runId}`),
-    reportRunEditRef: async () => {},
+    reportRunEditRef: async (runId: string, ts: string) => void events.push(`edit:${runId}:${ts}`),
   } as unknown as SlackCoreClient;
   const flow = createTurnFlow(core, "slack");
   const directory = {
@@ -38,6 +38,7 @@ function fixture(results: { submit: TurnResult; wait: TurnResult | null }) {
       conversation: { kind: "dm", threadRef: "dm:D1", audience: [{ externalId: "U1" }] },
       deliveryTarget: "D1",
       text: "please run it",
+      ...(surfaceTools ? { surfaceTools } : {}),
     },
   });
   const updates: any[] = [];
@@ -88,6 +89,19 @@ test("an approved resume that succeeds leaves no pin behind either", async () =>
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(f.flow.inFlightRuns.has("R2"), false);
   assert.match(String(f.updates.at(-1)?.text ?? ""), /done/);
+  assert.ok(f.events.includes("edit:R2:1.0"), "the run may replace the card with its reply");
+});
+
+test("an approved resume using surface tools does not receive the approval card as an edit target", async () => {
+  const f = fixture({ submit: { status: "queued", runId: "R4" }, wait: { status: "ok", reply: "" } }, true);
+  await f.clickApprove();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(
+    f.events.filter((e) => e.startsWith("edit:")),
+    [],
+    "a post from the run must not replace the card, which the handler rewrites to the decision afterwards",
+  );
+  assert.equal(f.flow.inFlightRuns.has("R4"), false);
 });
 
 test("an approved resume that is stopped before replying settles the card without a stopped note", async () => {
@@ -103,4 +117,63 @@ test("an approved resume that is stopped before replying settles the card withou
     f.updates.some((u) => /Stopped\.|\(no response\)/.test(String(u?.text ?? ""))),
     false,
   );
+});
+
+test("a recovered approval resumes in the original web conversation", async () => {
+  const threadRef = "web:U1:7c1d2f4e-0b7a-4a51-9d0e-3f5c2b8a6e10";
+  const submitted: Array<{ conversation: { threadRef: string }; deliveryTarget: string; approval: unknown }> = [];
+  const edits: string[] = [];
+  const core = {
+    getApproval: async () => ({
+      command: "deploy",
+      reason: "needs approval",
+      request: {
+        surface: "web",
+        actor: { externalId: "U1" },
+        conversation: { kind: "dm", threadRef },
+        deliveryTarget: threadRef,
+        text: "ship it",
+      },
+    }),
+    submitTurn: async (turn: (typeof submitted)[number]) => {
+      submitted.push(turn);
+      return { status: "queued", runId: "R9" };
+    },
+    waitRun: async () => ({ status: "ok", reply: "shipped" }),
+    ackRunDelivery: async () => {},
+    reportRunEditRef: async (runId: string) => void edits.push(runId),
+  } as unknown as SlackCoreClient;
+  const directory = { classifyActor: async () => ({ externalId: "U1", displayName: "Alice" }) } as never;
+  const approvals = createApprovals({
+    core,
+    flow: createTurnFlow(core, "slack"),
+    directory,
+    threads: createThreadTracker(),
+  });
+  const handlers: Array<{ pattern: RegExp; handler: ActionHandler }> = [];
+  approvals.registerActions({ action: (pattern, handler) => void handlers.push({ pattern, handler }) });
+  const noOp = async () => ({ ok: true, ts: "9.9" });
+  const client = {
+    chat: { update: noOp, postMessage: noOp, postEphemeral: noOp },
+  };
+  const click = async (actionId: string, requestId: string) => {
+    await handlers
+      .find((h) => h.pattern.test(actionId))!
+      .handler({
+        ack: async () => {},
+        body: { user: { id: "U1" }, channel: { id: "D1" }, message: { ts: "1.0" } },
+        action: { action_id: actionId, value: requestId },
+        client,
+      });
+  };
+  await click("hilo_allow_once", "req-9");
+  await click("hilo_deny", "req-10");
+  assert.deepEqual(
+    submitted.map((turn) => [turn.conversation.threadRef, turn.deliveryTarget, turn.approval]),
+    [
+      [threadRef, threadRef, { requestId: "req-9", approved: true, scope: "once" }],
+      [threadRef, threadRef, { requestId: "req-10", approved: false }],
+    ],
+  );
+  assert.deepEqual(edits, [], "the approval card must not become a web run's edit target");
 });

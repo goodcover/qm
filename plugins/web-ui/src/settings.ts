@@ -1,35 +1,41 @@
 import { settingsSection as titledSection } from "./settings-layout";
 import "./onboarding-welcome";
 import "./slack-account";
-import { openModelConnectManager, type StatusResponse } from "./model-connect";
+import "./model-connect";
 import {
   alwaysSteer,
-  api,
+  botRouting,
   fetchUiState,
   pinLatestPrompt,
   putUiState,
   setAlwaysSteer,
+  setBotRouting,
   setPinLatestPrompt,
-  withBase,
 } from "./core-bridge";
+import { api, withBase } from "./core-fetch";
 import { html, nothing, render, type TemplateResult } from "lit";
 import { Download, LogOut, Monitor, Moon, Sun, type IconNode } from "lucide";
 import { icon } from "./icons";
 import { appState, can, signOut } from "./shell";
 import { isPlainLeftClick, UI_BASE } from "./deep-link";
-import { brandName } from "./ui";
+import { brandName, fieldSelect } from "./ui";
+import { reportHandledError } from "./browser-errors";
+import { modKey } from "./composer-input";
 import { notificationsSettingsRow, onNotificationStateChange } from "./notifications";
 import { ADMIN_SECTIONS, OWNER_VIEWS, VIEW_TITLE, adminMounter, settingsRoute } from "./admin/sections";
 import { sessionsState, setGroupByActivity, setWebOnly } from "./sessions";
 import { errMessage, swallowAs } from "../../chassis/src/errors";
-import { importTheme, isPalette, themeCss, themeTokens, type Palette } from "./theme-import";
+import { importTheme, themeTokens, type Palette } from "./theme-import";
 import { answerEmbedder, hasEmbedder, tellEmbedder } from "./embedder";
+import {
+  applyStoredTheme,
+  CUSTOM_THEME_KEY,
+  storedCustomTheme,
+  storedTheme,
+  THEME_KEY,
+  type ThemeChoice,
+} from "./theme";
 
-type ThemeChoice = "light" | "dark" | "system" | "custom";
-
-const THEME_KEY = "theme";
-const CUSTOM_THEME_KEY = "theme:custom";
-const CUSTOM_THEME_STYLE_ID = "custom-theme";
 const THEME_FILE_ACCEPT = ".itermcolors,.plist,.json,.jsonc,application/json,text/xml,application/xml";
 
 const THEME_OPTIONS: Array<{ value: ThemeChoice; label: string; glyph: IconNode }> = [
@@ -40,26 +46,6 @@ const THEME_OPTIONS: Array<{ value: ThemeChoice; label: string; glyph: IconNode 
 
 let settingsHost: HTMLElement | null = null;
 let themeImportError: string | null = null;
-
-function storedTheme(): ThemeChoice {
-  try {
-    const stored = localStorage.getItem(THEME_KEY);
-    if (stored === "light" || stored === "dark") return stored;
-    if (stored === "custom" && storedCustomTheme()) return stored;
-  } catch {
-    void 0;
-  }
-  return "system";
-}
-
-function storedCustomTheme(): Palette | null {
-  try {
-    const parsed: unknown = JSON.parse(localStorage.getItem(CUSTOM_THEME_KEY) ?? "null");
-    return isPalette(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
 
 function storeCustomTheme(palette: Palette | null): void {
   try {
@@ -84,25 +70,7 @@ function publishTheme(): void {
 }
 
 export function applyTheme(): void {
-  const choice = storedTheme();
-  const custom = choice === "custom" ? storedCustomTheme() : null;
-  const root = document.documentElement;
-  let styleEl = document.getElementById(CUSTOM_THEME_STYLE_ID);
-  if (custom) {
-    const tokens = themeTokens(custom);
-    if (!styleEl) {
-      styleEl = document.createElement("style");
-      styleEl.id = CUSTOM_THEME_STYLE_ID;
-      document.head.appendChild(styleEl);
-    }
-    styleEl.textContent = themeCss(tokens);
-    root.classList.toggle("dark", tokens.dark);
-    publishTheme();
-    return;
-  }
-  styleEl?.remove();
-  const dark = choice === "system" ? window.matchMedia("(prefers-color-scheme: dark)").matches : choice === "dark";
-  root.classList.toggle("dark", dark);
+  applyStoredTheme();
   publishTheme();
 }
 
@@ -353,13 +321,26 @@ function pinPromptRow(): TemplateResult {
 function sendWhileWorkingRow(): TemplateResult {
   return choiceRow(
     "Sending while QM is working",
-    "Steer folds your message into the running task instead of waiting for it to finish.",
+    `Steer folds your message into the running task instead of waiting for it to finish. Press ${modKey}↵ to do the other one for a single message.`,
     [
       { value: false, label: "Queue" },
       { value: true, label: "Steer" },
     ],
     alwaysSteer(),
     setAlwaysSteer,
+  );
+}
+
+function botRoutingRow(): TemplateResult {
+  return choiceRow(
+    "Suggest a bot as I type",
+    `In a new chat, picks the bot your message is for and shows it next to Send. Click its X to send to ${brandName()} instead. Either way, you can pick a bot there yourself.`,
+    [
+      { value: true, label: "On" },
+      { value: false, label: "Off" },
+    ],
+    botRouting(),
+    setBotRouting,
   );
 }
 
@@ -410,112 +391,78 @@ function sidebarGroupingRow(): TemplateResult {
   );
 }
 
-let aiStatus: StatusResponse | null = null;
-let aiError = "";
-let aiBusy = false;
-let aiSaving = false;
-let aiRevision = 0;
+interface VoiceChoice {
+  id: string;
+  name: string;
+  description: string;
+}
 
-function acceptAiStatus(status: StatusResponse): void {
-  aiRevision++;
-  aiStatus = status;
-  if (appState.me) {
-    appState.me.individualModelAuth = status.individualModelAuth;
-    appState.me.modelAuthConnected = status.connections.some(
-      (c) => status.account === "personal" || status.account === c.provider,
-    );
+const voiceSetting = { requested: false, voice: "", voices: [] as VoiceChoice[], error: "" };
+
+async function loadVoiceSetting(): Promise<void> {
+  try {
+    const settings = await api<{ voice?: string; voices?: VoiceChoice[] }>("/api/voice");
+    voiceSetting.voice = settings.voice ?? "";
+    voiceSetting.voices = settings.voices ?? [];
+  } catch (error) {
+    reportHandledError("web:voice_settings", error);
+    voiceSetting.error = `Could not load the voices: ${errMessage(error)}`;
   }
   drawSettings();
 }
 
-window.addEventListener("model-account-changed", (event) => {
-  const status = (event as CustomEvent<StatusResponse>).detail;
-  if (status) {
-    aiBusy = false;
-    acceptAiStatus(status);
-  }
-});
-
-async function loadAiStatus(): Promise<void> {
-  if (aiSaving) return;
-  const revision = ++aiRevision;
-  aiBusy = true;
-  aiError = "";
+async function chooseVoice(id: string): Promise<void> {
+  const previous = voiceSetting.voice;
+  voiceSetting.voice = id;
+  voiceSetting.error = "";
   drawSettings();
   try {
-    const status = await api<StatusResponse>("/api/user-model-auth/status");
-    if (revision !== aiRevision) return;
-    acceptAiStatus(status);
+    voiceSetting.voice = (
+      await api<{ voice: string }>("/api/voice", { method: "PUT", body: JSON.stringify({ voice: id }) })
+    ).voice;
   } catch (error) {
-    aiError = errMessage(error);
+    reportHandledError("web:voice_choose", error);
+    voiceSetting.voice = previous;
+    voiceSetting.error = `Could not change the voice: ${errMessage(error)}`;
   }
-  aiBusy = false;
   drawSettings();
 }
 
-async function chooseAiAccount(account: "company" | "anthropic" | "openai"): Promise<void> {
-  if (aiBusy || aiSaving) return;
-  if (
-    account === aiStatus?.account &&
-    (account === "company" || aiStatus.connections.some((c) => c.provider === account))
-  )
-    return;
-  if (account !== "company" && !aiStatus?.connections.some((c) => c.provider === account)) {
-    openModelConnectManager(account);
-    return;
+function voiceRow(): TemplateResult {
+  if (!voiceSetting.requested) {
+    voiceSetting.requested = true;
+    void loadVoiceSetting();
   }
-  aiSaving = true;
-  aiError = "";
-  drawSettings();
-  try {
-    const status = await api<StatusResponse>("/api/user-model-auth/account", {
-      method: "POST",
-      body: JSON.stringify({
-        account: account === "company" ? "company" : "personal",
-        provider: account === "company" ? undefined : account,
-      }),
-    });
-    acceptAiStatus(status);
-    window.dispatchEvent(new CustomEvent("model-account-changed", { detail: status }));
-  } catch (error) {
-    aiError = errMessage(error);
-  }
-  aiSaving = false;
-  drawSettings();
-}
-
-function aiAccountsRow(): TemplateResult {
   return html`
     <div class="settings-row">
       <div class="settings-row-copy">
-        <div class="settings-row-title">AI access</div>
-        <div class="settings-row-note">Use company access or your own subscription.</div>
-        ${aiError ? html`<div class="settings-row-error" role="alert">${aiError} <button class="settings-theme-link" ?disabled=${aiSaving} @click=${loadAiStatus}>Retry</button></div>` : nothing}
-      </div>
-      <div class="settings-ai-controls">
-        <div class="settings-choice" role="group" aria-label="AI access">
-          ${(
-            [
-              ["company", "Company"],
-              ["anthropic", "Claude"],
-              ["openai", "ChatGPT / Codex"],
-            ] as const
-          ).map(
-            ([value, label]) => html`
-              <button
-                type="button"
-                class="settings-choice-option ${aiStatus?.account === value ? "selected" : ""}"
-                aria-pressed=${aiStatus?.account === value}
-                ?disabled=${aiBusy || aiSaving || !aiStatus || (value === "company" && aiStatus.required)}
-                @click=${() => void chooseAiAccount(value)}
-              >
-                ${label}
-              </button>
-            `,
-          )}
+        <div class="settings-row-title">Talk to ${brandName()} voice</div>
+        <div class="settings-row-note">
+          ${
+            voiceSetting.error
+              ? html`<span class="settings-row-error">${voiceSetting.error}</span>`
+              : `How ${brandName()} sounds when you talk to it. Applies from your next call.`
+          }
         </div>
-        ${aiStatus?.account === "anthropic" || aiStatus?.account === "openai" ? html`<button class="settings-theme-link" ?disabled=${aiBusy || aiSaving} @click=${() => openModelConnectManager(aiStatus!.account as "anthropic" | "openai")}>Connection settings</button>` : nothing}
       </div>
+      ${
+        voiceSetting.voices.length > 1
+          ? fieldSelect({
+              ariaLabel: "Voice",
+              options: voiceSetting.voices.map(
+                (voice) =>
+                  html`<option
+                    value=${voice.id}
+                    title=${voice.description}
+                    ?selected=${voice.id === voiceSetting.voice}
+                  >
+                    ${voice.name}
+                  </option>`,
+              ),
+              onChange: (id) => void chooseVoice(id),
+            })
+          : nothing
+      }
     </div>
   `;
 }
@@ -565,9 +512,11 @@ const PERSONAL_SECTIONS = ["general", "my-spend"];
 const NAV_VIEWS = new Set([...PERSONAL_SECTIONS, ...ADMIN_SECTIONS.flatMap((group) => group.views)]);
 
 function settingsSection(): string {
-  const view = settingsRoute(SETTINGS_BASE).view;
+  const { view, params, pathScope } = settingsRoute(SETTINGS_BASE);
   if (PERSONAL_SECTIONS.includes(view) || can("admin")) return view;
-  return can("owner") && OWNER_VIEWS.has(view) ? view : "general";
+  const unlockable =
+    can("developer") && view === "history" && !(pathScope || params.get("scope") || "org:").startsWith("org:");
+  return can("owner") && (OWNER_VIEWS.has(view) || unlockable) ? view : "general";
 }
 
 function settingsGo(url: string, replace = false): void {
@@ -588,6 +537,7 @@ const mountAdmin = adminMounter({
   apiBase: withBase("/api/admin"),
   org: () => appState.me?.org ?? "",
   fullAdmin: () => can("admin"),
+  developer: () => can("developer"),
   go: settingsGo,
   host: (view) => {
     if (view !== adminView || !adminHost) {
@@ -606,7 +556,7 @@ function navItem(view: string, section: string): TemplateResult {
   const active =
     view === section ||
     (view === "judgments" && section === "ackemoji") ||
-    (view === "users" && (section === "user" || section === "keychain"));
+    (view === "users" && (section === "user" || section === "keychain" || (section === "history" && !can("admin"))));
   return html`
     <a
       class="settings-nav-item ${active ? "active" : ""}"
@@ -639,8 +589,9 @@ function settingsNav(section: string): TemplateResult {
 function generalPane(): TemplateResult {
   return html`
     <div class="settings-general">
-      ${titledSection("Plan", aiAccountsRow())} ${titledSection("Appearance", themeRow())}
-      ${titledSection("Chat", html`${openBehaviorRow()} ${pinPromptRow()} ${sendWhileWorkingRow()}`)}
+      ${titledSection("Plan", html`<qm-model-connect></qm-model-connect>`)} ${titledSection("Appearance", themeRow())}
+      ${titledSection("Chat", html`${openBehaviorRow()} ${pinPromptRow()} ${sendWhileWorkingRow()} ${botRoutingRow()}`)}
+      ${can("voice") ? titledSection("Voice", voiceRow()) : nothing}
       ${titledSection("Sidebar", html`${sidebarSurfaceRow()} ${sidebarGroupingRow()}`)}
       ${titledSection("Desktop", html`${notificationsSettingsRow()} ${desktopRow()}`)}
       ${titledSection(
@@ -707,5 +658,4 @@ export function renderSettings(): void {
   if (section !== settingsRoute(SETTINGS_BASE).view) history.replaceState(null, "", SETTINGS_BASE);
   drawSettings();
   if (section !== "general") void mountAdmin();
-  void loadAiStatus();
 }

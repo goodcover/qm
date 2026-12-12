@@ -1,12 +1,38 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, powerMonitor, shell, session as electronSession } from "electron";
+import {
+  app,
+  autoUpdater,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  powerMonitor,
+  shell,
+  session as electronSession,
+  systemPreferences,
+} from "electron";
 import { readFile, writeFile, rename } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { hostname } from "node:os";
+import { promisify } from "node:util";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { callComputer, registerComputerRuntime, stopComputer } from "./runtime.mjs";
 import { registerComputerPermissions, showComputerPermissions, focusComputerPermissions } from "./permissions.mjs";
 import { createLogin, loginCallback } from "./login.mjs";
 import { startUpdates } from "./updates.mjs";
+import {
+  configureMeetings,
+  isRecording,
+  meetingMenu,
+  meetingState,
+  quitRecording,
+  refreshMeetings,
+  startMeeting,
+  stopRecording,
+} from "./meetings.mjs";
 import { tabStep } from "./shortcuts.mjs";
+import { contextMenuTemplate } from "./context-menu.mjs";
 import { instanceUrl, externalUrl, browserLoginUrl, loginDestination, internalUrl } from "./url.mjs";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
@@ -149,7 +175,28 @@ async function finishBrowserSignIn(url) {
 
 const ALLOWED_PERMISSIONS = new Set(["clipboard-sanitized-write", "notifications"]);
 
+function instanceRequest(pathname, method, signal, type, body) {
+  const origin = new URL(target).origin;
+  return instanceSession(target).fetch(new URL(pathname, origin).href, {
+    method,
+    signal,
+    redirect: "error",
+    credentials: "include",
+    headers: { origin, "x-qm-client": "desktop", ...(type ? { "content-type": type } : {}) },
+    body: type === "application/json" ? JSON.stringify(body) : body,
+  });
+}
+
+function openNotes(pathname) {
+  const url = new URL(pathname, target);
+  if (url.origin !== new URL(target).origin) return;
+  if (!mainWindow) return void showInstance(url.href);
+  mainWindow.show();
+  if (mainWindow.webContents.getURL() !== url.href) void mainWindow.loadURL(url.href);
+}
+
 async function showInstance(url) {
+  void refreshMeetings();
   pendingLogin?.controller.abort();
   pendingLogin = undefined;
   if (browserLoginUrl(url, new URL(url).origin)) url = loginDestination(url, url);
@@ -173,12 +220,46 @@ async function showInstance(url) {
   mainWindow = window;
   const origin = new URL(url).origin;
   const session = window.webContents.session;
-  const allowed = (permission, requestingUrl) =>
-    ALLOWED_PERMISSIONS.has(permission) && requestingUrl !== "about:blank" && internalUrl(requestingUrl, origin);
-  session.setPermissionRequestHandler((_contents, permission, callback, details) =>
-    callback(allowed(permission, details.requestingUrl)),
+  const trusted = (requestingUrl) => requestingUrl !== "about:blank" && internalUrl(requestingUrl, origin);
+  const allowed = (permission, requestingUrl) => ALLOWED_PERMISSIONS.has(permission) && trusted(requestingUrl);
+  let voice = false;
+  const voiceOn = async () => {
+    try {
+      const response = await session.fetch(new URL("/me", origin).href, {
+        redirect: "error",
+        credentials: "include",
+        headers: { origin, "x-qm-client": "desktop" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) console.error("QM desktop microphone denied: /me returned", response.status);
+      const permissions = response.ok ? (await response.json()).permissions : undefined;
+      voice = Array.isArray(permissions) && permissions.includes("voice");
+    } catch (error) {
+      console.error("QM desktop microphone denied: /me failed", error);
+      voice = false;
+    }
+    return voice;
+  };
+  const microphone = async () => {
+    if (!(await voiceOn())) return false;
+    if (process.platform !== "darwin" || systemPreferences.getMediaAccessStatus("microphone") === "granted")
+      return true;
+    return systemPreferences.askForMediaAccess("microphone");
+  };
+  session.setPermissionRequestHandler((_contents, permission, callback, details) => {
+    const audioOnly = details.mediaTypes?.length > 0 && details.mediaTypes.every((type) => type === "audio");
+    if (permission === "media" && audioOnly && trusted(details.requestingUrl))
+      return void microphone().then(callback, (error) => {
+        console.error("QM desktop microphone denied: permission request failed", error);
+        callback(false);
+      });
+    callback(allowed(permission, details.requestingUrl));
+  });
+  session.setPermissionCheckHandler(
+    (_contents, permission, requestingOrigin, details) =>
+      allowed(permission, requestingOrigin) ||
+      (permission === "media" && details?.mediaType === "audio" && voice && trusted(requestingOrigin)),
   );
-  session.setPermissionCheckHandler((_contents, permission, requestingOrigin) => allowed(permission, requestingOrigin));
   let handedOff = false;
   const children = new Set();
   const configureNavigation = (page) => {
@@ -259,6 +340,10 @@ async function showInstance(url) {
     page.webContents.on("will-navigate", navigate);
     page.webContents.on("will-redirect", navigate);
     page.webContents.on("will-attach-webview", (event) => event.preventDefault());
+    page.webContents.on("context-menu", (_event, params) => {
+      const template = contextMenuTemplate(params, (text) => clipboard.writeText(text));
+      if (template.length) Menu.buildFromTemplate(template).popup({ window: page });
+    });
     page.webContents.on("before-input-event", (event, input) => {
       const step = tabStep(input);
       if (!step) return;
@@ -298,6 +383,13 @@ async function showInstance(url) {
     });
   };
   configureNavigation(window);
+  window.on("close", (event) => {
+    if (quitting || process.platform !== "darwin") return;
+    event.preventDefault();
+    if (!window.isFullScreen()) return window.hide();
+    window.once("leave-full-screen", () => window.hide());
+    window.setFullScreen(false);
+  });
   window.on("closed", () => {
     stopComputer();
     for (const child of children) if (!child.isDestroyed()) child.destroy();
@@ -331,17 +423,29 @@ async function start() {
     await writeFile(`${configPath}.tmp`, JSON.stringify({ url }), { mode: 0o600 });
     await rename(`${configPath}.tmp`, configPath);
   };
-  const checkForUpdates = startUpdates(
-    async () => {
-      for (const page of workspaceWindows) if (!page.isDestroyed()) page.setEnabled(false);
-      for (const page of workspaceWindows) {
-        if (page.isDestroyed()) continue;
-        const ready = await page.webContents.executeJavaScript(`(() => {
+  const pagesReady = async () => {
+    for (const page of workspaceWindows) {
+      if (page.isDestroyed()) continue;
+      const ready = await page.webContents.executeJavaScript(`(() => {
         const event = new CustomEvent("qm:prepare-update", { cancelable: true, detail: { ready: false } });
         return window.dispatchEvent(event) && event.detail.ready;
       })()`);
-        if (!ready) return false;
-      }
+      if (!ready) return false;
+    }
+    return true;
+  };
+  let locked = false;
+  const lockWindows = (value) => {
+    if (locked === value) return;
+    locked = value;
+    for (const page of workspaceWindows) if (!page.isDestroyed()) page.setEnabled(!value);
+  };
+  const checkForUpdates = startUpdates(
+    async () => {
+      if (isRecording()) return false;
+      if (!(await pagesReady())) return false;
+      lockWindows(true);
+      if (!(await pagesReady())) return false;
       for (const page of workspaceWindows) {
         if (page.isDestroyed()) continue;
         await page.webContents.executeJavaScript('window.dispatchEvent(new Event("pagehide"))');
@@ -354,9 +458,7 @@ async function start() {
       }
       return true;
     },
-    () => {
-      for (const page of workspaceWindows) if (!page.isDestroyed()) page.setEnabled(true);
-    },
+    () => lockWindows(false),
   );
   const assertSetup = (event) => {
     if (event.sender !== setupWindow?.webContents || event.senderFrame?.url !== setupUrl) {
@@ -400,6 +502,23 @@ async function start() {
     assertWorkspace(event);
     if (!Number.isFinite(deadline)) throw new Error("Invalid computer deadline");
     return callComputer(args, deskOwner(event, clientId), deadline);
+  });
+  ipcMain.handle("qm:meeting-start", (event) => {
+    assertWorkspace(event);
+    return startMeeting();
+  });
+  ipcMain.handle("qm:meeting-stop", (event, discard) => {
+    assertWorkspace(event);
+    return stopRecording(discard === true);
+  });
+  ipcMain.handle("qm:meeting-state", (event) => {
+    assertWorkspace(event);
+    return meetingState();
+  });
+  ipcMain.handle("qm:computer-name", async (event) => {
+    assertWorkspace(event);
+    const { stdout } = await promisify(execFile)("scutil", ["--get", "ComputerName"]);
+    return stdout.trim() || hostname();
   });
   ipcMain.handle("qm:current-instance", (event) => {
     assertSetup(event);
@@ -461,6 +580,7 @@ async function start() {
               }
             },
           },
+          ...meetingMenu(),
         ],
       },
       { role: "editMenu" },
@@ -497,6 +617,13 @@ async function start() {
       { role: "windowMenu" },
     ]),
   );
+  configureMeetings({
+    request: instanceRequest,
+    openNotes,
+    publish: (state) => {
+      for (const page of workspaceWindows) if (!page.isDestroyed()) page.webContents.send("qm:meeting-state", state);
+    },
+  });
   app.on("activate", () => {
     if (focusComputerPermissions()) return;
     if (setupWindow) setupWindow.show();
@@ -511,9 +638,15 @@ async function start() {
   else showSetup();
 }
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
   quitting = true;
   stopComputer();
+  if (!isRecording()) return;
+  event.preventDefault();
+  void quitRecording().finally(() => app.quit());
+});
+autoUpdater.on("before-quit-for-update", () => {
+  quitting = true;
 });
 app.on("window-all-closed", () => {
   stopComputer();

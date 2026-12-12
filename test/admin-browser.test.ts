@@ -15,6 +15,7 @@ const ADMIN_PAGES = [
   "GET /v1/admin/ambient-judgments",
   "GET /v1/admin/audit",
   "GET /v1/admin/crons",
+  "GET /v1/admin/crons/:id",
   "PUT /v1/admin/crons/:id/destination",
   "PUT /v1/admin/crons/:id/runtime",
   "GET /v1/admin/custom-providers",
@@ -69,7 +70,9 @@ const ADMIN_PAGES = [
   "PUT /v1/admin/scopes/:scope/:resource",
   "GET /v1/admin/sessions",
   "GET /v1/admin/sessions/:id",
+  "GET /v1/admin/sessions/:id/items/:seq",
   "GET /v1/admin/sessions/:id/llm",
+  "PUT /v1/admin/sessions/:id/persona",
   "GET /v1/admin/skill-packs",
   "POST /v1/admin/skill-packs",
   "PATCH /v1/admin/skill-packs/:id",
@@ -99,6 +102,7 @@ const ADMIN_PAGES = [
   "PUT /v1/admin/users/:principalId/onboarding",
   "POST /v1/admin/users/:principalId/reactivate",
   "POST /v1/admin/users/:principalId/reset",
+  "POST /v1/admin/unlocks",
   "GET /v1/admin/whoami",
 ];
 

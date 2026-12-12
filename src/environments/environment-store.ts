@@ -1,7 +1,7 @@
 import { orgId as configOrgId } from "../config.ts";
 import { createPgPool } from "../persistence/pg-pool.ts";
 import type { ScopeId } from "../types.ts";
-import { tenantTables } from "../tenants/migrations.ts";
+import type { Tenant } from "../tenants/context.ts";
 
 export interface Environment {
   id: string;
@@ -32,6 +32,7 @@ export interface EnvironmentStore {
   attach(scopeId: ScopeId, environmentId: string, attachedBy: string): Promise<void>;
   getAttachment(scopeId: ScopeId): Promise<EnvironmentAttachment | null>;
   attachmentsFor(environmentId: string): Promise<EnvironmentAttachment[]>;
+  targetScopes(tenant: Tenant): Promise<string[]>;
 }
 
 export async function resolveEnvironmentId(store: EnvironmentStore | undefined, scopeId: ScopeId): Promise<string> {
@@ -65,41 +66,8 @@ export function createPostgresEnvironmentStore(
   opts: { now?: () => number } = {},
 ): EnvironmentStore {
   const now = opts.now ?? (() => Date.now());
-  const { q } = createPgPool(connectionString, [
-    {
-      id: "environments/store/0001",
-      statements: [
-        `CREATE TABLE IF NOT EXISTS environments(
-        id TEXT PRIMARY KEY, org_id TEXT NOT NULL, name TEXT, owner_actor_id TEXT,
-        created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL
-      )`,
-        `CREATE TABLE IF NOT EXISTS environment_attachments(
-        scope_id TEXT PRIMARY KEY,
-        environment_id TEXT NOT NULL REFERENCES environments(id),
-        attached_by TEXT NOT NULL, attached_at BIGINT NOT NULL
-      )`,
-        `CREATE INDEX IF NOT EXISTS environment_attachments_by_env
-        ON environment_attachments(environment_id)`,
-      ],
-    },
-    ...tenantTables(
-      "environments/store/0002-tenants",
-      [
-        { table: "environments", primaryKey: "id" },
-        { table: "environment_attachments", primaryKey: "scope_id" },
-      ],
-      {
-        references: [
-          {
-            table: "environment_attachments",
-            name: "environment_attachments_environment_id_fkey",
-            columns: "environment_id",
-            references: "environments(tenant_id, id)",
-          },
-        ],
-      },
-    ),
-  ]);
+  const pg = createPgPool(connectionString);
+  const { q } = pg;
   return {
     async create(input): Promise<Environment> {
       const ts = now();
@@ -135,6 +103,17 @@ export function createPostgresEnvironmentStore(
     async attachmentsFor(environmentId): Promise<EnvironmentAttachment[]> {
       const rows = await q("SELECT * FROM environment_attachments WHERE environment_id = $1", [environmentId]);
       return rows.map(rowToAttachment);
+    },
+    async targetScopes(tenant) {
+      const rows = await pg.forTenant(tenant).q(
+        `SELECT id AS scope_id FROM environments WHERE tenant_id = $1 AND org_id = $2
+         UNION
+         SELECT a.scope_id FROM environment_attachments a JOIN environments e
+           ON e.tenant_id = a.tenant_id AND e.id = a.environment_id
+         WHERE e.tenant_id = $1 AND e.org_id = $2`,
+        [tenant.id, configOrgId()],
+      );
+      return rows.map((row) => row.scope_id as string);
     },
   };
 }

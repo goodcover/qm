@@ -21,9 +21,9 @@ test(
     const locks = maps.map(({ pool }) => createPostgresAdvisoryLock(pool, { pollMs: 10 }));
     const keychains = maps.map((factory, index) =>
       createKeychain({
-        creds: factory.map<KeychainCredential>("company_auth_creds"),
-        grants: factory.map<KeychainGrant>("company_auth_grants"),
-        asks: factory.map<KeychainAsk>("company_auth_asks"),
+        creds: factory.map<KeychainCredential>("keychain_credentials"),
+        grants: factory.map<KeychainGrant>("keychain_grants"),
+        asks: factory.map<KeychainAsk>("keychain_asks"),
         key: deriveConnectorKey("synthetic-postgres-company-key"),
         lock: locks[index]!,
       }),

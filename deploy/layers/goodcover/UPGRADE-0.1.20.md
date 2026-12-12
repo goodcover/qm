@@ -1,5 +1,8 @@
 # Goodcover v0.1.20 source sync
 
+This records the upgrade **to** 0.1.20. For the current upgrade check **from**
+0.1.20 and release QA, see [Upstream updates and CI](README.md#upstream-updates-and-ci).
+
 The source target is upstream `v0.1.20`, commit `ff2f9054af2c72d5f391960db9346dc6bf683f63`, merged
 with its ancestry onto Goodcover `master` (`c02c71f0d77410d4f7354a56847d32358bced898`): 360 upstream
 commits after `v0.1.19` (`39954e449381e1f77f9bc8a884c8a8ec525e4245`). It is a source candidate:

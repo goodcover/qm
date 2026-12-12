@@ -9,6 +9,7 @@ export function createRunReads(
   | "getByDedupKey"
   | "requestSources"
   | "activeForThreads"
+  | "hasRunningForThreads"
   | "activeForThread"
   | "inFlightForThread"
   | "inFlight"
@@ -21,6 +22,7 @@ export function createRunReads(
     | "getByDedupKey"
     | "requestSources"
     | "activeForThreads"
+    | "hasRunningForThreads"
     | "activeForThread"
     | "inFlightForThread"
     | "inFlight"
@@ -69,6 +71,17 @@ export function createRunReads(
         }),
       );
     },
+    async hasRunningForThreads(tenant, threadRefs): Promise<boolean> {
+      if (!threadRefs.length) return false;
+      const rows = await pg
+        .forTenant(tenant)
+        .q(
+          "SELECT EXISTS (SELECT 1 FROM runs WHERE tenant_id = $1 AND session_id = ANY($2::text[]) AND status = 'running') AS running",
+          [tenant.id, [...new Set(threadRefs)]],
+        );
+      return Boolean(rows[0]?.running);
+    },
+
     async activeForThread(sessionId: string): Promise<Run | null> {
       return (await reads.activeForThreads([sessionId])).get(sessionId) ?? null;
     },
@@ -95,11 +108,17 @@ export function createRunReads(
       return rows.map((r) => r.session_id as string);
     },
 
-    async list({ limit = 200, threadRef }: { limit?: number; threadRef?: string } = {}): Promise<Run[]> {
+    async list({
+      limit = 200,
+      threadRef,
+      surface,
+    }: { limit?: number; threadRef?: string; surface?: string } = {}): Promise<Run[]> {
       const { rows } = threadRef
         ? await q(
-            "SELECT * FROM runs WHERE session_id = $1 OR starts_with(session_id, $1 || ':task:') OR starts_with(session_id, $1 || ':status:') ORDER BY created_at DESC, seq DESC LIMIT $2",
-            [threadRef, limit],
+            surface
+              ? "SELECT * FROM runs WHERE session_id = $1 AND request::jsonb ->> 'surface' = $3 ORDER BY created_at DESC, seq DESC LIMIT $2"
+              : "SELECT * FROM runs WHERE session_id = $1 OR starts_with(session_id, $1 || ':task:') OR starts_with(session_id, $1 || ':status:') ORDER BY created_at DESC, seq DESC LIMIT $2",
+            surface ? [threadRef, limit, surface] : [threadRef, limit],
           )
         : await q("SELECT * FROM runs ORDER BY created_at DESC, seq DESC LIMIT $1", [limit]);
       return rows.map(rowToRun);

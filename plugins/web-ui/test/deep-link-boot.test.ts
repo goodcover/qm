@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { CoreSession } from "../src/core-bridge.ts";
-import { harness, SESSION, type Harness } from "./deep-link-boot-fixture.ts";
+import { harness, SESSION, settle, type Harness } from "./deep-link-boot-fixture.ts";
+
+for (const query of [
+  new URLSearchParams({ threadRef: SESSION.threadRef }),
+  new URLSearchParams({ threadRef: "missing", fallbackThreadRef: SESSION.threadRef }),
+]) {
+  test(`the thread link ${query} opens its accessible session`, async (t) => {
+    const h = await harness({ path: `/s?${query}`, listSessions: [SESSION] });
+    t.after(() => h.close());
+    await h.boot();
+    assert.equal(h.visibleConversation().state.sessionId, SESSION.id);
+    assert.equal(location.pathname, `/s/${SESSION.id}`);
+  });
+}
 
 test("a share link paints its conversation from the transcript, without waiting for the session list", async () => {
   const h = await harness({ path: "/s/sess-deep" });
@@ -392,7 +405,9 @@ async function openSearchHit(hit: Record<string, unknown>) {
   input.value = "linked";
   input.dispatchEvent(new InputEvent("input", { bubbles: true }));
   await until(
-    () => Boolean(document.querySelector(".chat-search-who.user, .chat-search-who.agent")),
+    () =>
+      Boolean(document.querySelector(".chat-search-row.chat")) &&
+      !document.querySelector(".chat-search-results")!.textContent!.includes("Searching"),
     "the hit is listed",
   );
   input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
@@ -423,29 +438,112 @@ test("opening a title-only search hit opens the chat at its latest messages", as
   }
 });
 
-test("a file link opens that file in the viewer with its Markdown rendered", async () => {
-  const h = await harness({
-    path: "/files?file=doc1",
-    api: (path) => {
-      if (path === "/api/files/doc1")
-        return Response.json({ id: "doc1", name: "housing index.md", mimetype: "text/markdown" });
-      if (path.startsWith("/api/files/doc1/content")) return new Response("# Housing index");
-      return undefined;
-    },
-  });
+const markdownFile = (path: string): Response | undefined => {
+  if (path === "/api/files/doc1")
+    return Response.json({
+      id: "doc1",
+      name: "housing index.md",
+      mimetype: "text/markdown",
+      openable: true,
+      createdAt: Date.UTC(2025, 2, 3),
+    });
+  if (path.startsWith("/api/files/doc1/content")) return new Response("# Housing index");
+  if (path === "/api/files/zip1") return Response.json({ id: "zip1", name: "report.zip", mimetype: "application/zip" });
+  return undefined;
+};
+const stubShowModal = (): void => {
   document.defaultView!.HTMLDialogElement.prototype.showModal = function () {
     this.open = true;
   };
-  const booted = h.boot();
+};
+const viewerShows = async (): Promise<string | undefined> => {
+  const shown = () => document.querySelector<HTMLElement & { content?: string }>(".file-viewer qm-markdown")?.content;
+  for (let i = 0; i < 1000 && !shown(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  return shown();
+};
+
+test("a file link clicked in a chat previews the file over that chat", async () => {
+  const h = await harness({ path: "/s/sess-deep", api: markdownFile });
+  stubShowModal();
+  const windows: unknown[] = [];
+  const opened = { opener: document.defaultView };
+  document.defaultView!.open = (url) => (windows.push(url), opened as Window);
+  const click = (file: string): boolean => {
+    const link = Object.assign(document.createElement("a"), { href: `/files/${file}`, target: "_blank" });
+    document.body.append(link);
+    return !link.dispatchEvent(new document.defaultView!.MouseEvent("click", { bubbles: true, cancelable: true }));
+  };
   try {
-    const shown = () => document.querySelector<HTMLElement & { content?: string }>(".file-viewer qm-markdown")?.content;
-    for (let i = 0; i < 1000 && !shown(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
-    assert.equal(shown(), "# Housing index");
-    assert.equal(document.querySelector(".file-viewer-head strong")?.textContent, "housing index.md");
+    await h.boot();
+    assert.equal(click("doc1"), true, "the link must not open the app in another window");
+    assert.equal(await viewerShows(), "# Housing index");
+    assert.equal(click("zip1"), true);
+    await settle(() => windows.length > 0);
+    assert.deepEqual(windows, ["/api/files/zip1/content/report.zip"], "a file with no preview opens on its own");
+    assert.equal(opened.opener, null);
+    assert.equal(h.visibleConversation().state.sessionId, SESSION.id);
   } finally {
-    h.releaseRemoteSplit();
-    h.releaseSessions();
-    await booted;
     await h.close();
   }
 });
+
+const keychainApi = (p: string) => {
+  if (p === "/api/connectors")
+    return Response.json({
+      providers: {
+        google: { connected: true, available: true },
+        doordash: { needsReconnect: true, available: true },
+        notion: { available: true },
+      },
+    });
+  if (p === "/api/keychain/overview") return Response.json({ credentials: [{ id: "c1", service: "Stripe" }] });
+};
+
+for (const path of ["/keychain/doordash", "/keychain#doordash"])
+  test(`${path} opens that account's page once the keychain loads`, async () => {
+    const h = await harness({ path, api: keychainApi });
+    try {
+      await h.boot();
+      await settle(() => Boolean(document.querySelector(".kc-detail")));
+      assert.match(document.querySelector(".kc-detail h1")?.textContent ?? "", /doordash\s*Reconnect needed/);
+      assert.equal(location.pathname, "/keychain/doordash");
+    } finally {
+      await h.close();
+    }
+  });
+
+test("/keychain#notion scrolls to and flashes an account without a page", async () => {
+  const h = await harness({ path: "/keychain#notion", api: keychainApi });
+  try {
+    await h.boot();
+    await settle(() => Boolean(document.querySelector(".kc-flash")));
+    const row = document.querySelector('[data-kc-item="notion"]');
+    assert.ok(row?.classList.contains("kc-flash"));
+    assert.equal(row?.getAttribute("data-scrolled"), "true");
+  } finally {
+    await h.close();
+  }
+});
+
+for (const [path, view, pathname] of [
+  ["/projects/group/web-project-p1", "chats", "/"],
+  ["/contexts?scope=group:web-project-p1", "contexts", "/contexts"],
+] as const)
+  test(`${path} uses ordinary navigation without redirecting to bots`, async () => {
+    const h = await harness({
+      path,
+      contexts: [{ scopeId: "personal:tester", kind: "personal", name: null, sessionCount: 0, lastActivityAt: null }],
+    });
+    try {
+      h.releaseSessions();
+      await h.boot();
+      assert.equal(h.appState.currentView, view);
+      assert.equal(location.pathname, pathname);
+      assert.equal(
+        h.requests.some((req) => req.startsWith("/api/personas/")),
+        false,
+      );
+    } finally {
+      await h.close();
+    }
+  });

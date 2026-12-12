@@ -14,6 +14,7 @@ import {
   type OAuthState,
   ACCOUNT_TYPES,
   isAccountType,
+  keychainRowPath,
   oauthCallbackUrl,
 } from "../../connectors/oauth.ts";
 import { providerTokenStatuses } from "../../credentials/connector-status.ts";
@@ -22,29 +23,34 @@ import type { ServerDeps } from "../deps.ts";
 import { personKey, samePerson } from "../../directory/person.ts";
 import { errMessage, swallowAs } from "../../util/errors.ts";
 import { normalizeInboundExpiresAt } from "../expiry.ts";
-import { sendJson, sendRedirect } from "../http.ts";
+import { refuseImpersonated, sendJson, sendRedirect } from "../http.ts";
 import { audit, isObj, requirePersonAuthority, resolveSelfRead } from "./shared.ts";
 import type { ApiCtx, BaseCtx, Route } from "./route.ts";
 import { forInboxLoopsPeople } from "./loops.ts";
+import { returnPathSession } from "../../connectors/connection-wake.ts";
 
 const OAUTH_STATE_MAX_AGE_MS = 10 * 60_000;
-function oauthStateSecret(deps: ServerDeps, signingSecret: string | undefined): string {
-  const value = deps.oauthStateSecret ?? signingSecret;
-  if (!value) throw new Error("OAuth state secret required");
-  return value;
+function oauthStateKeys(deps: ServerDeps, signingKeys: string[] | undefined): string[] {
+  const keys = deps.oauthStateSecret ? [deps.oauthStateSecret] : signingKeys;
+  if (!keys) throw new Error("OAuth state secret required");
+  return keys;
 }
 
 type OAuthFlowContext = Omit<OAuthState, "issuedAt" | "nonce">;
 
-function beginOAuthFlow(deps: ServerDeps, secret: string | undefined, state: OAuthFlowContext): Promise<string> {
+function beginOAuthFlow(deps: ServerDeps, signingKeys: string[] | undefined, state: OAuthFlowContext): Promise<string> {
   if (deps.oauthFlows) return deps.oauthFlows.start(state);
-  return sealOAuthState(state, { secret: oauthStateSecret(deps, secret) });
+  return sealOAuthState(state, { secret: oauthStateKeys(deps, signingKeys)[0]! });
 }
 
-async function resumeOAuthFlow(deps: ServerDeps, secret: string | undefined, param: string): Promise<OAuthState> {
+async function resumeOAuthFlow(
+  deps: ServerDeps,
+  signingKeys: string[] | undefined,
+  param: string,
+): Promise<OAuthState> {
   const stored = deps.oauthFlows ? await deps.oauthFlows.finish(param) : null;
   if (stored) return stored;
-  return openOAuthState(param, { secret: oauthStateSecret(deps, secret), maxAgeMs: OAUTH_STATE_MAX_AGE_MS });
+  return openOAuthState(param, { secret: oauthStateKeys(deps, signingKeys), maxAgeMs: OAUTH_STATE_MAX_AGE_MS });
 }
 
 function parseAccountType(v: string | null | undefined): AccountType {
@@ -58,16 +64,6 @@ async function providerConfigured(deps: ServerDeps, provider: string): Promise<b
   } catch {
     return false;
   }
-}
-
-function parseOAuthRoute(pathname: string): { provider: string; action: "start" | "callback" } | null {
-  const prefix = "/v1/connectors/oauth/";
-  if (!pathname.startsWith(prefix)) return null;
-  const parts = pathname.slice(prefix.length).split("/");
-  if (parts.length !== 2) return null;
-  const [provider, action] = parts;
-  if (!provider || (action !== "start" && action !== "callback")) return null;
-  return { provider: decodeURIComponent(provider), action };
 }
 
 function safeReturnTo(value: unknown): string | undefined {
@@ -150,9 +146,12 @@ async function connectorProviderStatus(
   return Object.fromEntries(entries);
 }
 
-async function oauthCallback(ctx: BaseCtx): Promise<void> {
-  const { deps, secret, url, res } = ctx;
-  const provider = parseOAuthRoute(ctx.pathname)!.provider;
+async function oauthCallback(ctx: ApiCtx): Promise<void> {
+  const { deps, url, res } = ctx;
+  const actor = personKey(ctx.actor?.p);
+  if (!actor) return sendJson(res, 401, { error: "unauthorized", message: "sign in to complete this connection" });
+  if (ctx.actor?.imp) return refuseImpersonated(res);
+  const provider = ctx.params.provider!;
   const code = url.searchParams.get("code") ?? "";
   const stateParam = url.searchParams.get("state") ?? "";
   const providerError = url.searchParams.get("error");
@@ -160,10 +159,24 @@ async function oauthCallback(ctx: BaseCtx): Promise<void> {
   if (!code || !stateParam) return sendJson(res, 400, { error: "bad_request", message: "code and state required" });
   let state;
   try {
-    state = await resumeOAuthFlow(deps, secret, stateParam);
+    state = await resumeOAuthFlow(deps, ctx.signingKeys, stateParam);
     if (state.provider !== provider) throw new Error("OAuth provider mismatch");
     if (state.orgId !== undefined && state.orgId !== configOrgId()) {
       throw new Error("OAuth state is for a different org");
+    }
+    if (!samePerson(actor, state.principalId)) {
+      audit(ctx, {
+        principalId: ctx.actor!.p,
+        action: "connector.oauth.callback.wrong_recipient",
+        resource: provider,
+        scopeLabel: state.principalId,
+      });
+      const label = oauthProvider(provider)?.label;
+      return sendJson(res, 403, {
+        error: "wrong_recipient",
+        ...(label ? { label } : {}),
+        message: "signed-in account does not match the account that started this connection",
+      });
     }
     if (!(await deps.replayDedupe.claim(`oauth:${state.nonce}`, state.issuedAt + OAUTH_STATE_MAX_AGE_MS))) {
       throw new Error("OAuth state was already used or replay protection is unavailable");
@@ -178,6 +191,7 @@ async function oauthCallback(ctx: BaseCtx): Promise<void> {
     });
     if (!token.accessToken) throw new Error("oauth exchange returned an empty access token");
     const stamped = { ...token, clientRef: client.clientRef, accountType, orgId: configOrgId() };
+    const linkedBefore = await principalHasProvider(deps, provider, state.principalId, (st) => st.connected);
     for (const host of hosts)
       await deps.connectorTokens.setConnectorToken(host, state.principalId, stamped, accountType);
     audit(ctx, {
@@ -186,6 +200,13 @@ async function oauthCallback(ctx: BaseCtx): Promise<void> {
       resource: provider,
       scopeLabel: state.principalId,
     });
+    if (!linkedBefore)
+      deps.connectionWake({
+        principal: state.principalId,
+        connector: oauthProvider(provider)?.label ?? provider,
+        linkId: `oauth:${state.nonce}`,
+        sessionId: returnPathSession(state.returnTo),
+      });
     if (state.consentLinkId && deps.consentLinks) {
       await deps.consentLinks.redeem(state.consentLinkId).catch(swallowAs("connectors: redeem consent link", null));
     }
@@ -201,7 +222,12 @@ async function oauthCallback(ctx: BaseCtx): Promise<void> {
   }
 }
 
-async function principalHasProvider(deps: ServerDeps, provider: string, principalId: string): Promise<boolean> {
+async function principalHasProvider(
+  deps: ServerDeps,
+  provider: string,
+  principalId: string,
+  usable = (st: OAuthTokenStatus) => st.connected && !st.needsReconnect,
+): Promise<boolean> {
   const p = oauthProvider(provider);
   if (!p) return false;
   for (const host of p.hosts) {
@@ -209,15 +235,15 @@ async function principalHasProvider(deps: ServerDeps, provider: string, principa
       const st = await deps.connectorTokens
         .connectorTokenStatus(host, principalId, at)
         .catch(swallowAs("connectors: token status", { connected: false } as OAuthTokenStatus));
-      if (st.connected && !st.needsReconnect) return true;
+      if (usable(st)) return true;
     }
   }
   return false;
 }
 
 async function consentRedeem(ctx: ApiCtx): Promise<void> {
-  const { res, deps, secret, url } = ctx;
-  const clicker = personKey(ctx.req.headers["x-consent-clicker"] as string | undefined);
+  const { res, deps, url } = ctx;
+  const clicker = personKey(ctx.actor?.p);
   if (!clicker) return sendJson(res, 401, { error: "unauthorized", message: "sign in to complete this connection" });
   const linkId = decodeURIComponent(ctx.params.linkId ?? "");
   const peeked = await deps.consentLinks.peek(linkId);
@@ -252,7 +278,7 @@ async function consentRedeem(ctx: ApiCtx): Promise<void> {
     }
     const returnTo = safeReturnTo(url.searchParams.get("returnTo")) ?? rec.returnTo;
     const codeVerifier = oauthProvider(rec.provider)?.pkce ? generateCodeVerifier() : undefined;
-    const state = await beginOAuthFlow(deps, secret, {
+    const state = await beginOAuthFlow(deps, ctx.signingKeys, {
       provider: rec.provider,
       principalId: rec.principalId,
       redirectUri: rec.redirectUri,
@@ -337,7 +363,8 @@ async function consentMint(ctx: ApiCtx): Promise<void> {
     });
   }
   const returnTo =
-    safeReturnTo(typeof b.returnTo === "string" ? b.returnTo : null) ?? (deps.portalUrl ? "/connectors" : undefined);
+    safeReturnTo(typeof b.returnTo === "string" ? b.returnTo : null) ??
+    (deps.portalUrl ? keychainRowPath(provider) : undefined);
   const { linkId } = await deps.consentLinks.mint({
     principalId: capability.actorId,
     orgId: configOrgId(),
@@ -370,12 +397,14 @@ interface OAuthStart {
 }
 
 async function oauthStart(ctx: ApiCtx): Promise<void> {
-  const { url, pathname } = ctx;
+  const { url, deps } = ctx;
+  const provider = ctx.params.provider!;
   return startOAuth(ctx, {
-    provider: parseOAuthRoute(pathname)!.provider,
+    provider,
     principalId: url.searchParams.get("principalId") ?? "",
     redirectUri: url.searchParams.get("redirectUri") ?? "",
-    returnTo: safeReturnTo(url.searchParams.get("returnTo")),
+    returnTo:
+      safeReturnTo(url.searchParams.get("returnTo")) ?? (deps.portalUrl ? keychainRowPath(provider) : undefined),
     accountType: parseAccountType(url.searchParams.get("accountType")),
   });
 }
@@ -386,7 +415,7 @@ async function browserOAuthStart(ctx: ApiCtx): Promise<void> {
   const base = ctx.deps.portalUrl.replace(/\/$/, "");
   const provider = ctx.params.provider!;
   const body = isObj(ctx.body) ? ctx.body : {};
-  const returnTo = appReturnPath(body, safeReturnTo(body.returnTo) ?? "/keychain");
+  const returnTo = appReturnPath(body, safeReturnTo(body.returnTo) ?? keychainRowPath(provider));
   if (!returnTo) return sendJson(ctx.res, 400, { error: "invalid_return_state" });
   return startOAuth(ctx, {
     provider,
@@ -398,7 +427,7 @@ async function browserOAuthStart(ctx: ApiCtx): Promise<void> {
 }
 
 async function startOAuth(ctx: ApiCtx, start: OAuthStart): Promise<void> {
-  const { res, deps, secret } = ctx;
+  const { res, deps } = ctx;
   const provider = oauthProvider(start.provider);
   if (!provider)
     return sendJson(res, 404, { error: "not_found", message: `unknown OAuth provider: ${start.provider}` });
@@ -414,7 +443,7 @@ async function startOAuth(ctx: ApiCtx, start: OAuthStart): Promise<void> {
       });
     }
     const codeVerifier = provider.pkce ? generateCodeVerifier() : undefined;
-    const state = await beginOAuthFlow(deps, secret, {
+    const state = await beginOAuthFlow(deps, ctx.signingKeys, {
       provider: start.provider,
       principalId,
       redirectUri,
@@ -546,20 +575,6 @@ async function catalog(ctx: ApiCtx): Promise<void> {
   return sendJson(res, 200, { catalog: entries });
 }
 
-const OAUTH_FLOW_TENANT = {
-  by: "oauth_flow",
-  key: (_params: Record<string, string>, url: URL) => url.searchParams.get("state") ?? undefined,
-} as const;
-
-export const connectorRawRoutes: ReadonlyArray<Route<BaseCtx>> = [
-  {
-    match: (m, p) => m === "GET" && parseOAuthRoute(p)?.action === "callback",
-    auth: "public",
-    tenant: OAUTH_FLOW_TENANT,
-    handle: oauthCallback,
-  },
-];
-
 export async function gmailSent(ctx: ApiCtx): Promise<void> {
   const principal = ctx.actor?.p;
   ctx.res.setHeader("Cache-Control", "no-store");
@@ -617,9 +632,16 @@ export const connectorRoutes: ReadonlyArray<Route<ApiCtx>> = [
   {
     method: "GET",
     path: "/v1/connectors/oauth/consent/redeem/:linkId",
+    actor: "person",
     auth: "source",
-    tenant: { by: "consent_link", key: (params) => params.linkId },
     handle: consentRedeem,
+  },
+  {
+    method: "GET",
+    path: "/v1/connectors/oauth/:provider/callback",
+    actor: "person",
+    auth: "source",
+    handle: oauthCallback,
   },
   {
     method: "POST",
@@ -631,7 +653,8 @@ export const connectorRoutes: ReadonlyArray<Route<ApiCtx>> = [
   },
   { method: "GET", path: "/v1/app-return", auth: "public", tenant: "none", handle: appReturn },
   {
-    match: (m, p) => m === "GET" && parseOAuthRoute(p)?.action === "start",
+    method: "GET",
+    path: "/v1/connectors/oauth/:provider/start",
     actor: "query.principalId",
     auth: "source",
     handle: oauthStart,

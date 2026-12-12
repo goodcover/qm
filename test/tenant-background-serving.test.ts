@@ -15,7 +15,7 @@ import { createTenantSlackRuntimes } from "../src/surfaces/slack-tenants.ts";
 import { createPostgresRunSignalStore } from "../src/runs/postgres-run-signal-store.ts";
 import type { DeliveryStore } from "../src/delivery/delivery-store.ts";
 import { withTenant } from "../src/tenants/context.ts";
-import { testDatabaseUrl } from "./support/test-database.ts";
+import { testDatabaseUrl, createTestMapTables } from "./support/test-database.ts";
 import { ownerUrl } from "./support/test-tenant.ts";
 
 const skip = process.env.DATABASE_URL ? false : "set DATABASE_URL (a Postgres) to run the serving claim tests";
@@ -38,6 +38,7 @@ before(async () => {
   runtime = createPostgresRunStore(url);
   deliveries = createPostgresDeliveryStore(url);
   maps = createPostgresMapFactory(url);
+  await createTestMapTables(url, { serving_probe: [] });
   await runtime.runs.list({ limit: 1 });
   await deliveries.pending("slack");
   owner = new pg.Pool({ connectionString: ownerUrl(url).toString() });
@@ -107,6 +108,16 @@ test("background claims skip work owned by a tenant that is not serving", { skip
   assert.deepEqual(tenantsOf(await uploads.claimExpired(Date.now())), [serving]);
   assert.deepEqual(tenantsOf(await vectors.claimTenants()), [serving]);
   assert.deepEqual(tenantsOf(await signals.pendingRuns()), [serving]);
+  await owner.query(
+    `INSERT INTO file_edit_blobs(tenant_id, blob_key, reclaim_after)
+     SELECT id, 'files/edits/' || replace(id::text, '-', '') || '/' || repeat('a', 32), 0 ${both}`,
+    [serving, parked],
+  );
+  const editClaims = await owner.query("SELECT tenant_id::text AS tenant_id FROM claim_reclaimable_file_edit_blobs()");
+  assert.deepEqual(
+    editClaims.rows.map((row) => String(row.tenant_id)),
+    [serving],
+  );
 
   const discovered: string[] = [];
   const sessions = createPostgresSessionStore(url);

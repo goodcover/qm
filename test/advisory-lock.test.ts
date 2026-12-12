@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createPgPool } from "../src/persistence/pg-pool.ts";
 import { createPostgresAdvisoryLock, createNoopAdvisoryLock } from "../src/persistence/advisory-lock.ts";
-import { testAdvisoryLock } from "./support/test-database.ts";
+import { testAdvisoryLock, createTestMapTables } from "./support/test-database.ts";
 import { personalScope } from "../src/types.ts";
 
 const URL = process.env.DATABASE_URL;
@@ -133,6 +133,11 @@ test("pg sandbox upgrade runs once across cores and never overwrites a newer def
   const pgA = createPgPool(URL!);
   const pgB = createPgPool(URL!);
   const release = Promise.withResolvers<string[]>();
+  await createTestMapTables(URL!, {
+    upgrade_sandbox_records: [],
+    upgrade_sandbox_defaults: [],
+    upgrade_sandbox_marker: [],
+  });
   try {
     const maps = (pg: typeof pgA) => ({
       availableBackends: ["local"] as const,
@@ -391,4 +396,42 @@ test("multi-key locks retain unawaited nested work until it finishes", async () 
   release.resolve();
   await outer;
   assert.equal(await lock.tryWithLock!("nested", async () => true), true);
+});
+
+test("pg mutex: failed unlock destroys poisoned client and preserves inner errors", { skip }, async () => {
+  const { Pool } = await import("pg");
+  const pool = new Pool({ connectionString: URL, max: 1, connectionTimeoutMillis: 2_000 });
+  const pg = createPgPool(URL!);
+  const other = createPgPool(URL!);
+  let fault: (sql: string) => Promise<unknown> | undefined = (s) =>
+    s.includes("pg_advisory_unlock") ? Promise.reject(new Error("unlock timeout")) : undefined;
+  const connect = async () => {
+    const client = await pool.connect();
+    const run = client.query.bind(client) as (...a: unknown[]) => unknown;
+    return Object.assign(client, {
+      query: (...a: unknown[]) => (typeof a[0] === "string" && fault(a[0])) || run(...a),
+    });
+  };
+  const lock = createPostgresAdvisoryLock({ ...pg, sessionPool: async () => ({ connect }) } as never, { pollMs: 5 });
+  const contender = createPostgresAdvisoryLock(other, { pollMs: 5, timeoutMs: 2_000 });
+  const key = `unlock-poison:${crypto.randomUUID()}`;
+  try {
+    await assert.rejects(() => lock.withLock(key, async () => "ok"), /unlock timeout/);
+    assert.equal(await contender.withLock(key, async () => "free"), "free");
+    await assert.rejects(() => lock.withLock(key, () => Promise.reject(new Error("inner boom"))), /inner boom/);
+    assert.equal(await contender.withLock(key, async () => "free-again"), "free-again");
+    fault = (s) => (s.includes("pg_advisory_unlock") ? Promise.resolve({ rows: [{ unlocked: false }] }) : undefined);
+    await lock.tryWithLocks!([key], async () => {
+      await lock.withLock(`${key}:in`, async () => "not-held");
+      await assert.rejects(() => lock.withLock(key, async () => "x"), /advisory lock session is broken/);
+      await assert.rejects(() => lock.withLock(`${key}:after`, async () => "x"), /advisory lock session is broken/);
+    });
+    assert.equal(await contender.withLock(key, async () => "free-not-held"), "free-not-held");
+    fault = (s) => (s.includes("pg_try_advisory_lock") ? Promise.reject(new Error("lock err")) : undefined);
+    await assert.rejects(() => lock.withLock(key, async () => "never"), /lock err/);
+    fault = () => undefined;
+    assert.equal(await lock.withLock(key, async () => "recovered"), "recovered");
+  } finally {
+    await Promise.all([pool.end(), pg.close(), other.close()]);
+  }
 });

@@ -47,7 +47,7 @@ function describeLiveEdit(r: { name?: string; id: string; version: number; url: 
 }
 
 export function workspaceTools(kit: ToolKit) {
-  const { ref, opts, recordCall, recordResult } = kit;
+  const { ref, recordCall, recordResult } = kit;
   const discoverSkills = (search: boolean) =>
     defineTool({
       name: search ? "search_skills" : "list_skills",
@@ -97,11 +97,7 @@ export function workspaceTools(kit: ToolKit) {
       name: Type.String({ description: "Skill name from the skills index, list, or search." }),
       source: Type.Optional(Type.String({ description: "Source from the list/search call that found it." })),
       path: Type.Optional(Type.String({ description: "Relative file to return instead of SKILL.md." })),
-      ...(opts?.sandboxResources
-        ? {
-            sandbox_id: Type.Optional(Type.String({ description: "Sandbox to sync into; omit for the default." })),
-          }
-        : {}),
+      sandbox_id: Type.Optional(Type.String({ description: "Sandbox to sync into; omit for the default." })),
     }),
     async execute(callId, params) {
       const tc = ref.current;
@@ -367,6 +363,12 @@ export function workspaceTools(kit: ToolKit) {
             "https origins allowed to iframe the app (https://*.example.com works); list every intermediate frame. [] forbids. Omit to keep.",
         }),
       ),
+      thumbnail: Type.Optional(
+        Type.String({
+          description:
+            "Self-contained HTML miniature of the app for its Apps-page card, drawn in a 360x220 frame with no scripts or network: its real title in large type, its colors and most recognizable element (rules in the publish skill). Send on first publish; later omit to keep it unless the look or purpose changed substantially.",
+        }),
+      ),
       sandbox_id: sandboxSelector("Sandbox holding `dir`; omit for the default."),
     }),
     async execute(callId, params) {
@@ -386,6 +388,7 @@ export function workspaceTools(kit: ToolKit) {
         const reach = describePublishAudience(r.audience);
         const alwaysOnNote = r.alwaysOn ? "\nAlways-on: the app is kept warm — no idle cold starts." : "";
         const embedNote = r.embedAncestors?.length ? `\nEmbeddable by: ${r.embedAncestors.join(", ")}` : "";
+        const thumbnailNote = params.thumbnail !== undefined ? "\nThumbnail saved." : "";
         const publicNote = r.public ? "\nAccess: public — anyone with the link can open it without signing in." : "";
         const dataNote = r.dataDir
           ? `\nDurable data: runtime state written under ${r.dataDir} ($DATA_DIR) survives restarts and redeploys — keep SQLite at ${r.dataDir}/app.db (it gets the strongest durability the runtime offers). If this app writes runtime state anywhere else on disk, migrate it there (data deliberately baked into the repo stays where it is).`
@@ -404,7 +407,7 @@ export function workspaceTools(kit: ToolKit) {
             ...(r.liveEdit ? { liveEdit: r.liveEdit } : {}),
           },
           text(
-            `${r.liveEdit ? describeLiveEdit(r, r.liveEdit) : `Published ${r.name ?? r.id} (v${r.version}) → ${r.url}`}\n${reach}${publicNote}${alwaysOnNote}${embedNote}${dataNote}`,
+            `${r.liveEdit ? describeLiveEdit(r, r.liveEdit) : `Published ${r.name ?? r.id} (v${r.version}) → ${r.url}`}\n${reach}${publicNote}${alwaysOnNote}${embedNote}${thumbnailNote}${dataNote}`,
           ),
         );
       } catch (e) {

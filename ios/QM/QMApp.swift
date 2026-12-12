@@ -7,9 +7,9 @@ extension EnvironmentValues {
 
 @main
 struct QMApp: App {
-  @State private var model = AppModel()
+  @UIApplicationDelegateAdaptor private var delegate: QMAppDelegate
   var body: some Scene {
-    WindowGroup { RootView(model: model).tint(QMTheme.ink) }
+    WindowGroup { RootView(model: delegate.model).tint(QMTheme.ink) }
   }
 }
 
@@ -18,7 +18,7 @@ struct RootView: View {
     case search, archived, setup
   }
 
-  @State private var showingMore = false
+  @State private var page = ShellPage.main
 
   @State private var homePath: [Page] = []
   @Bindable var model: AppModel
@@ -126,7 +126,7 @@ struct RootView: View {
     }
     .modifier(
       ShellChrome(
-        model: model, showingConversations: $showingConversations, showingMore: $showingMore,
+        model: model, showingConversations: $showingConversations, page: $page,
         blankChat: blankChat, onNew: newChat)
     )
     .environment(\.qmIdentity, model.identity)
@@ -175,6 +175,11 @@ struct RootView: View {
         listVisible: homePath.isEmpty, phase: phase, model: model)
     )
     .task(id: webOnly) { await model.narrow(webOnly: webOnly) }
+    .onChange(of: model.notifiedConversation, initial: true) { _, conversation in
+      guard let conversation else { return }
+      model.notifiedConversation = nil
+      open(conversation)
+    }
     .onChange(of: model.client?.hasSession) { _, hasSession in
       if hasSession == false {
         selectedConversation = nil
@@ -190,7 +195,7 @@ struct RootView: View {
       #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     selectedConversation = conversation
     homePath = []
-    showingMore = false
+    page = .main
     showingConversations = false
   }
 
@@ -276,7 +281,10 @@ struct RootView: View {
   @ViewBuilder
   private var shell: some View {
     if let client = model.client, let identity = model.identity {
-      if showingMore {
+      if page == .voice {
+        NavigationStack { VoiceView(client: client) }
+          .modifier(NavRoom())
+      } else if page == .more {
         NavigationStack { MoreGrid(identity: identity, client: client) }
           .modifier(NavRoom())
       } else if let conversation = selectedConversation {
@@ -296,7 +304,7 @@ struct RootView: View {
     }
   }
 
-  private var blankChat: Bool { !showingMore && selectedConversation?.localOnly == true }
+  private var blankChat: Bool { page == .main && selectedConversation?.localOnly == true }
 
   private func newChat() {
     // Already on a blank chat: just bring it back instead of doing nothing.

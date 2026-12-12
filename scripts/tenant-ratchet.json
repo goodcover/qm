@@ -1,6 +1,7 @@
 {
   "mintSites": 28,
-  "implicitQueries": 319,
-  "ambientReads": 69,
-  "ambientCaches": 35
+  "implicitQueries": 315,
+  "ambientReads": 67,
+  "ambientCaches": 35,
+  "bootReads": 23
 }

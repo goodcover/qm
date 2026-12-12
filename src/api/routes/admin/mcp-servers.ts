@@ -243,6 +243,7 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
       : {}),
     ...(existing?.tools ? { tools: existing.tools } : {}),
     ...(existing?.about ? { about: existing.about } : {}),
+    ...(existing?.instructions ? { instructions: existing.instructions } : {}),
     ...(approval === "annotations" ? {} : { approval }),
     ...(catalog ? { catalog } : {}),
     ...(attestActor ? { attestActor } : {}),
@@ -285,7 +286,8 @@ export async function putMcpServer(ctx: ApiCtx): Promise<void> {
     try {
       const listing = await ctx.deps.mcpToolService.probe(server, authorized.id);
       toolNames = listing.tools.map((t) => t.name);
-      if (listing.about) server.about = listing.about;
+      server.about = listing.about;
+      server.instructions = listing.instructions;
     } catch (e) {
       return sendJson(ctx.res, 400, {
         error: "unreachable",

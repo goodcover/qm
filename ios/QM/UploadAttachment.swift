@@ -155,7 +155,7 @@ enum AttachmentUpload {
     }
   }
 
-  static func read(_ url: URL, name suppliedName: String? = nil, type: UTType? = nil) throws
+  static func read(_ url: URL, name suppliedName: String? = nil) throws
     -> PreparedAttachment
   {
     try Task.checkCancellation()
@@ -200,7 +200,7 @@ enum AttachmentUpload {
     retained = true
     return PreparedAttachment(
       name: name,
-      mimetype: type?.preferredMIMEType ?? values.contentType?.preferredMIMEType
+      mimetype: values.contentType?.preferredMIMEType
         ?? UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
         ?? "application/octet-stream",
       url: staging, size: size,
@@ -229,7 +229,6 @@ struct PickedMedia: Transferable {
 
 @MainActor enum AttachmentSource {
   case file(URL)
-  case image(NSItemProvider)
   case media(name: String, load: @Sendable () async throws -> URL)
 
   static func photos(_ items: [PhotosPickerItem], date: Date = Date()) -> [AttachmentSource] {
@@ -255,6 +254,32 @@ struct PickedMedia: Transferable {
     }
   }
 
+  static func pastedImages(_ pasteboard: UIPasteboard, date: Date = Date()) -> [AttachmentSource] {
+    guard pasteboard.hasImages else { return [] }
+    let kept: [UTType] = [.png, .jpeg, .gif, .webP]
+    let images = (0..<pasteboard.numberOfItems).compactMap { index -> (Data?, UTType)? in
+      let item = IndexSet(integer: index)
+      let types = (pasteboard.types(forItemSet: item)?.first ?? []).compactMap(UTType.init)
+        .filter { $0.conforms(to: .image) }
+      guard let type = types.first(where: kept.contains) ?? types.first else { return nil }
+      return (pasteboard.data(forPasteboardType: type.identifier, inItemSet: item)?.first, type)
+    }
+    return images.enumerated().map { ordinal, image in
+      .media(name: mediaName(video: false, ordinal: ordinal, date: date)) {
+        let (data, type) = image
+        let original = kept.contains(type)
+        guard
+          let bytes = original
+            ? data : data.flatMap(UIImage.init(data:))?.jpegData(compressionQuality: 0.9)
+        else { throw QMError.message("The pasted image could not be read. Copy it again.") }
+        let url = PickedMedia.scratch(
+          (original ? type : .jpeg).preferredFilenameExtension ?? "jpeg")
+        try bytes.write(to: url, options: .completeFileProtection)
+        return url
+      }
+    }
+  }
+
   nonisolated static func mediaName(video: Bool, ordinal: Int, date: Date) -> String {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -266,7 +291,6 @@ struct PickedMedia: Transferable {
   var name: String {
     switch self {
     case .file(let url): return url.lastPathComponent
-    case .image(let provider): return provider.suggestedName ?? "Pasted image"
     case .media(let name, _): return name
     }
   }
@@ -281,30 +305,6 @@ struct PickedMedia: Transferable {
       let suffix = url.pathExtension
       return try await AttachmentUpload.prepare(
         url, name: suffix.isEmpty ? name : "\(name).\(suffix)")
-    case .image(let provider):
-      guard
-        let type = provider.registeredTypeIdentifiers.compactMap(UTType.init)
-          .first(where: { $0.conforms(to: .image) })
-      else { throw QMError.message("The clipboard does not contain a supported image.") }
-      var filename = FilePreviewResource.filename(provider.suggestedName ?? "Pasted image")
-      if URL(fileURLWithPath: filename).pathExtension.isEmpty,
-        let suffix = type.preferredFilenameExtension
-      {
-        filename += ".\(suffix)"
-      }
-      let name = filename
-      return try await withCheckedThrowingContinuation { continuation in
-        provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
-          do {
-            guard let url else {
-              throw error ?? QMError.message("The image could not be read. Copy it and try again.")
-            }
-            continuation.resume(returning: try AttachmentUpload.read(url, name: name, type: type))
-          } catch {
-            continuation.resume(throwing: error)
-          }
-        }
-      }
     }
   }
 }
@@ -313,21 +313,18 @@ struct AttachmentPicker: View {
   let uploading: Bool
   @Binding var error: String?
   let onSelect: ([AttachmentSource]) -> Void
+  @State private var showingOptions = false
+  @State private var pending: Option?
   @State private var showingImporter = false
   @State private var showingPhotos = false
   @State private var showingCamera = false
   @State private var photoSelection: [PhotosPickerItem] = []
 
+  private enum Option { case camera, photos, files }
+
   var body: some View {
-    Menu {
-      Button("Photo library", systemImage: "photo.on.rectangle") { showingPhotos = true }
-      if UIImagePickerController.isSourceTypeAvailable(.camera) {
-        Button("Take photo", systemImage: "camera") { showingCamera = true }
-      }
-      Button("Choose files", systemImage: "doc") { showingImporter = true }
-      PasteButton(supportedContentTypes: [.image]) { providers in
-        onSelect(providers.map(AttachmentSource.image))
-      }
+    Button {
+      showingOptions = true
     } label: {
       Image(systemName: "plus")
         .font(.system(size: 15, weight: .medium))
@@ -336,6 +333,15 @@ struct AttachmentPicker: View {
         .background(QMTheme.ink.opacity(0.08), in: Circle())
         .frame(width: 44, height: 44)
         .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .sensoryFeedback(.impact(weight: .light), trigger: showingOptions) { _, new in new }
+    .popover(isPresented: $showingOptions, arrowEdge: .bottom) {
+      options
+        .presentationCompactAdaptation(.popover)
+        // Open the chosen picker only once the popover is gone, so the two presentations never
+        // overlap (UIKit drops a presentation requested while another is still on screen).
+        .onDisappear(perform: openPending)
     }
     .accessibilityLabel(uploading ? "Uploading attachments" : "Attach files")
     .disabled(uploading)
@@ -368,6 +374,66 @@ struct AttachmentPicker: View {
         }
       }
     }
+  }
+}
+
+extension AttachmentPicker {
+  fileprivate var options: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      if UIImagePickerController.isSourceTypeAvailable(.camera) {
+        row("Camera", systemImage: "camera") { choose(.camera) }
+      }
+      row("Photos", systemImage: "photo") { choose(.photos) }
+      row("Files", systemImage: "paperclip") { choose(.files) }
+    }
+    .padding(.vertical, 12)
+    .frame(minWidth: 240, alignment: .leading)
+  }
+
+  private func openPending() {
+    guard let option = pending else { return }
+    pending = nil
+    switch option {
+    case .camera: showingCamera = true
+    case .photos: showingPhotos = true
+    case .files: showingImporter = true
+    }
+  }
+
+  private func choose(_ option: Option) {
+    pending = option
+    showingOptions = false
+  }
+
+  private func row(_ title: String, systemImage: String, action: @escaping () -> Void)
+    -> some View
+  {
+    Button(action: action) {
+      HStack(spacing: 16) {
+        Image(systemName: systemImage)
+          .font(.title3)
+          .frame(width: 48, height: 48)
+          .background(QMTheme.ink.opacity(0.08), in: Circle())
+        Text(title)
+          .font(.title3)
+        Spacer(minLength: 0)
+      }
+      .foregroundStyle(QMTheme.ink)
+      .padding(.horizontal, 16)
+      .padding(.vertical, 6)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(AttachmentRowStyle())
+  }
+}
+
+/// Dims and presses a row down a touch so each option feels like a physical key.
+private struct AttachmentRowStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .scaleEffect(configuration.isPressed ? 0.97 : 1)
+      .opacity(configuration.isPressed ? 0.75 : 1)
+      .animation(.spring(duration: 0.2), value: configuration.isPressed)
   }
 }
 

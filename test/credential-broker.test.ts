@@ -1,11 +1,15 @@
 import { testTenant } from "./support/test-tenant.ts";
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { brokerCredentialCall, type BrokerFetch } from "../src/api/credential-broker.ts";
+import { once } from "node:events";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { brokerCredentialCall, realBrokerFetch, type BrokerFetch } from "../src/api/credential-broker.ts";
+import { brokerConnectorCall } from "../src/api/connector-broker.ts";
 import type { CapabilityClaims } from "../src/auth/capability-token.ts";
 import type { DecryptedServiceCredential, ServiceCredentialReader } from "../src/credentials/keychain.ts";
 import { createPostgresCredentialUsageSink } from "../src/admin/postgres-credential-usage-sink.ts";
 import { testDatabaseUrl } from "./support/test-database.ts";
+import type { ReviewRecord } from "../src/auto-pilot/review.ts";
 
 import { installPrincipalLinks } from "../src/directory/person.ts";
 import { personalScope } from "../src/types.ts";
@@ -34,7 +38,7 @@ const claims = (credentials: string[]): CapabilityClaims => ({
   exp: Date.now() + 60_000,
 });
 
-function captureFetch(): {
+function captureFetch(response = '{"ok":true}'): {
   fetch: BrokerFetch;
   calls: Array<{ url: string; method: string; headers: Record<string, string>; body?: string }>;
 } {
@@ -46,7 +50,7 @@ function captureFetch(): {
       headers: init.headers,
       ...(init.body !== undefined ? { body: init.body } : {}),
     });
-    return { status: 200, contentType: "application/json", text: async () => '{"ok":true}' };
+    return { status: 200, contentType: "application/json", text: async () => response };
   };
   return { fetch, calls };
 }
@@ -660,4 +664,205 @@ test("a daily cap admits that many outbound calls per UTC day, then refuses with
 test("a capped credential refuses closed when no usage ledger can count its calls", async () => {
   const capped = { reader: reader({ slug: "x-firehose", allowedPathPrefixes: ["/2/"], maxRequestsPerDay: 3 }) };
   assert.equal((await brokerCredentialCall(base(capped))).status, 503);
+});
+
+test("realBrokerFetch uses publicFetch and refuses private addresses before connecting", async (t) => {
+  let tcpHits = 0;
+  const sock = createNetServer((s) => {
+    tcpHits++;
+    s.destroy();
+  });
+  sock.listen(0, "127.0.0.1");
+  await once(sock, "listening");
+  t.after(() => sock.close());
+  const port = (sock.address() as AddressInfo).port;
+  for (const host of ["127.0.0.1", "localhost"]) {
+    const res = await brokerCredentialCall(
+      base({
+        reader: reader({ slug: "x-firehose", host, allowedPathPrefixes: ["/"] }),
+        body: { credential: "x-firehose", method: "GET", url: `https://${host}:${port}/secret` },
+        fetchImpl: realBrokerFetch,
+      }),
+    );
+    assert.equal(res.status, 403, host);
+    assert.equal((res.json as { error: string }).error, "host_not_allowed");
+    assert.match((res.json as { message: string }).message, /PRIVATE_NETWORK_ALLOWED_ORIGINS/);
+  }
+  const conn = await brokerConnectorCall({
+    claims: { ...claims([]), deployment: "d1" },
+    body: { connector: "localhost", method: "GET", url: "https://localhost/v1/data" },
+    loadApp: async () => ({
+      id: "d1",
+      createdBy: "U1",
+      ownerScopeId: personalScope("U1"),
+      connectors: ["localhost"],
+    }),
+    tokens: { connectorAccessToken: async () => "tok" } as never,
+    fetchImpl: realBrokerFetch,
+  });
+  assert.equal(conn.status, 403);
+  assert.equal((conn.json as { error: string }).error, "host_not_allowed");
+  assert.equal(tcpHits, 0);
+  const withUserinfo = new URL("https://api.x.com/2/tweets/search/recent");
+  withUserinfo.username = "u";
+  withUserinfo.password = "p";
+  const userinfo = await brokerCredentialCall(
+    base({
+      body: { credential: "x-firehose", method: "GET", url: withUserinfo.toString() },
+      fetchImpl: captureFetch().fetch,
+    }),
+  );
+  assert.equal(userinfo.status, 403);
+  assert.equal((userinfo.json as { error: string }).error, "scheme_not_allowed");
+  const multiline = ["val1", "val2", ""].join("\n");
+  const audited: string[] = [];
+  const badSecret = await brokerCredentialCall(
+    base({
+      reader: reader({
+        slug: "x-firehose",
+        secret: multiline,
+        injection: { header: "X-Api-Key", scheme: "" },
+        allowedPathPrefixes: ["/2/"],
+      }),
+      fetchImpl: realBrokerFetch,
+      audit: (e) => audited.push(e.detail ?? ""),
+    }),
+  );
+  assert.equal(badSecret.status, 502);
+  assert.equal(audited.length, 1);
+  assert.match(audited[0]!, /redacted/);
+  assert.doesNotMatch(audited[0]!, /val1|val2/);
+  const connAudited: string[] = [];
+  const badConn = await brokerConnectorCall({
+    claims: { ...claims([]), deployment: "d1" },
+    body: { connector: "api.example.com", method: "GET", url: "https://api.example.com/v1/data" },
+    loadApp: async () => ({
+      id: "d1",
+      createdBy: "U1",
+      ownerScopeId: personalScope("U1"),
+      connectors: ["api.example.com"],
+    }),
+    tokens: { connectorAccessToken: async () => "conn-part1\nconn-part2\n" } as never,
+    fetchImpl: realBrokerFetch,
+    audit: (e) => connAudited.push(e.detail ?? ""),
+  });
+  assert.equal(badConn.status, 502);
+  assert.equal(connAudited.length, 1);
+  assert.match(connAudited[0]!, /redacted/);
+  assert.doesNotMatch(connAudited[0]!, /conn-part1|conn-part2/);
+});
+
+const clearedReview = (cleared: string, from: string) => ({
+  get: async (id: string): Promise<ReviewRecord | null> =>
+    id === cleared
+      ? {
+          id,
+          subject: { kind: "commit", repo: "o/r", base: "main", from },
+          verdict: "accept",
+          findings: [],
+          tier: { label: "review", decision: "low-risk", reasons: [] },
+          answer: "",
+          model: "test",
+          by: "U1",
+          at: 0,
+        }
+      : null,
+});
+
+test("an armed turn merges through the broker only the head core cleared", async () => {
+  const cleared = "a".repeat(40);
+  const from = "c".repeat(40);
+  const reviews = clearedReview(cleared, from);
+  const call = (slug: string, method: string, url: string, body: string | undefined, armed = true) => {
+    const cap = captureFetch(JSON.stringify({ base: { sha: from } }));
+    return brokerCredentialCall(
+      base({
+        claims: { ...claims([slug]), ...(armed ? { autoPilot: true as const } : {}) },
+        body: { credential: slug, method, url, ...(body ? { body } : {}) },
+        reader: reader({ slug, host: new URL(url).hostname, allowedMethods: ["GET", "POST", "PUT"] }),
+        fetchImpl: cap.fetch,
+        reviews,
+      }),
+    ).then((r) => ({ status: r.status, fetched: cap.calls.length }));
+  };
+  const rest = (head: string) =>
+    [
+      ["github", "PUT", "https://api.github.com/repos/o/r/pulls/7/merge", JSON.stringify({ sha: head })],
+      ["github", "PUT", "https://api.github.com/repos/o/r/pulls/7/%6Derge", JSON.stringify({ sha: head })],
+    ] as const;
+  const ok = { status: 200, fetched: 1 };
+  const held = { status: 403, fetched: 0 };
+  for (const [slug, method, url, body] of rest(cleared)) {
+    assert.deepEqual(await call(slug, method, url, body), { ...ok, fetched: 2 }, url);
+  }
+  for (const [slug, method, url, body] of rest("b".repeat(40))) {
+    assert.deepEqual(await call(slug, method, url, body), held, url);
+    assert.deepEqual(await call(slug, method, url, body, false), ok, `${url} unarmed`);
+  }
+  const graphql = JSON.stringify({
+    query: `mutation { mergePullRequest(input: {pullRequestId: "P", expectedHeadOid: "${cleared}"}) { clientMutationId } }`,
+  }).replace("mergeP", "merge\\u0050");
+  for (const [method, url, body] of [
+    ["PUT", "https://api.github.com/repos/o/r/pulls/7/merge", "{}"],
+    ["POST", "https://api.github.com/repos/o/r/merges", JSON.stringify({ base: "main", head: "x" })],
+    ["POST", "https://api.github.com/graphql", graphql],
+    ["PUT", "https://api.github.com/repos/o/r/contents/a.md", JSON.stringify({ message: "m", content: "" })],
+    ["POST", "https://api.github.com/repos/o/r/git/refs", JSON.stringify({ ref: "refs/heads/x", sha: cleared })],
+  ] as const)
+    assert.deepEqual(await call("github", method, url, body), held, `${url} ${body}`);
+  const gitlab = `https://gitlab.com/api/v4/projects/1/merge_requests/2/merge?sha=${cleared}`;
+  assert.deepEqual(await call("gitlab", "PUT", gitlab, undefined), held);
+  assert.deepEqual(
+    await call("github", "POST", "https://api.github.com/graphql", '{"query":"{ viewer { login } }"}'),
+    ok,
+  );
+  assert.deepEqual(await call("linear", "POST", "https://api.linear.app/graphql", '{"query":"mutation { a }"}'), ok);
+});
+
+test("an armed merge is held with GitHub's reason unless the pull request is open at the reviewed head and base", async () => {
+  const head = "a".repeat(40);
+  const from = "c".repeat(40);
+  const merge = async (pull: Record<string, unknown> | number, mergeBase = from) => {
+    const urls: string[] = [];
+    const fetchImpl: BrokerFetch = async (url) => {
+      urls.push(url);
+      const reply = (status: number, body: unknown) => ({
+        status,
+        contentType: "application/json",
+        text: async () => JSON.stringify(body),
+      });
+      if (typeof pull === "number" && !url.endsWith("/merge")) return reply(pull, { message: "Not Found" });
+      return reply(200, url.includes("/compare/") ? { merge_base_commit: { sha: mergeBase } } : pull);
+    };
+    const result = await brokerCredentialCall(
+      base({
+        claims: { ...claims(["github"]), autoPilot: true as const },
+        body: {
+          credential: "github",
+          method: "PUT",
+          url: "https://api.github.com/repos/o/r/pulls/7/merge",
+          body: JSON.stringify({ sha: head }),
+        },
+        reader: reader({ slug: "github", host: "api.github.com", allowedMethods: ["GET", "PUT"] }),
+        fetchImpl,
+        reviews: clearedReview(head, from),
+      }),
+    );
+    return {
+      merged: urls.some((url) => url.endsWith("/merge")),
+      message: String((result.json as { message?: string }).message ?? ""),
+    };
+  };
+  const pr = (over: Record<string, unknown> = {}) => ({ base: { sha: from }, ...over });
+  assert.equal((await merge(pr())).merged, true);
+  assert.equal((await merge(pr({ base: { sha: "d".repeat(40) } }))).merged, true);
+  const holds: Array<[Record<string, unknown> | number, RegExp, string?]> = [
+    [pr({ base: { sha: "d".repeat(40) } }), /diverges from e{40}, but QM reviewed the diff from c{40}/, "e".repeat(40)],
+    [404, /could not read pull request 7: GitHub answered HTTP 404: .*Not Found/],
+  ];
+  for (const [pull, why, mergeBase] of holds) {
+    const held = await merge(pull, mergeBase);
+    assert.equal(held.merged, false, String(why));
+    assert.match(held.message, why);
+  }
 });

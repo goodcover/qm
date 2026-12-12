@@ -1,9 +1,17 @@
 import { swallowAs } from "../util/errors.ts";
+import { uuidSchema } from "../util/ids.ts";
 import { isSystemActor, parseScopeId } from "../types.ts";
+import type { ConnectorSource } from "../surfaces/contract.ts";
 
 import { foldPrincipalId, principalLinks } from "./person-refs.ts";
 
 export { foldPrincipalId, installPrincipalLinks, type PrincipalLinkResolver } from "./person-refs.ts";
+
+export const TRUSTED_SUBJECT_PREFIX = "oidc:";
+
+export function isTrustedSubject(id: string): boolean {
+  return id.startsWith(TRUSTED_SUBJECT_PREFIX);
+}
 
 export function canonicalPerson(id: string): string {
   const key = foldPrincipalId(id);
@@ -42,11 +50,13 @@ export function ownPrivateConversation(
   return attestableAudience(actorId, scope) && attestableAudience(actorId, audienceScope);
 }
 
-export type AttestAudience = "personal" | "any";
+export type AttestAudience = "personal" | "any" | "guests";
 
 export interface AttestingTurn {
   actAsActor?: boolean;
   botActor?: boolean;
+  messageId?: string;
+  source?: ConnectorSource;
 }
 
 export function attestsInAudience(
@@ -57,7 +67,9 @@ export function attestsInAudience(
 ): boolean {
   if (turn.botActor === true) return false;
   if (attestableAudience(actorId, scope)) return true;
-  return audience === "any" && turn.actAsActor === true && !!actorId && !isSystemActor(actorId);
+  return (
+    (audience === "any" || audience === "guests") && turn.actAsActor === true && !!actorId && !isSystemActor(actorId)
+  );
 }
 
 export function attestedPerson(id: string | undefined, callee: string): string {
@@ -85,6 +97,13 @@ export function ownsWebThread(threadRef: string, id: string): boolean {
   return personIds(id).some((owner) => threadRef.startsWith(`web:${owner}:`));
 }
 
+export function freshWebThread(threadRef: string, id: string): boolean {
+  return personIds(id).some(
+    (owner) =>
+      threadRef.startsWith(`web:${owner}:`) && uuidSchema.safeParse(threadRef.slice(`web:${owner}:`.length)).success,
+  );
+}
+
 export function rosterIds(id: string): string[] {
   const ids = [id.trim(), ...personIds(id)].filter(Boolean);
   return [...new Set(ids.flatMap((x) => [x, foldPrincipalId(x)]))];
@@ -101,9 +120,25 @@ export function samePerson(a: string | null | undefined, b: string | null | unde
   return key !== "" && key === personKey(b);
 }
 
+export function hasAllPeople(presentIds: readonly string[], requiredIds: readonly string[]): boolean {
+  if (!requiredIds.length) return false;
+  const present = new Set(presentIds.map(personKey).filter(Boolean));
+  return requiredIds.every((id) => {
+    const key = personKey(id);
+    return key !== "" && present.has(key);
+  });
+}
+
 export interface RosterPerson {
   principalId?: string;
   slackId?: string;
+}
+
+export function directorySlackId(member: RosterPerson | undefined): string | undefined {
+  if (member?.slackId) return member.slackId;
+  if (member?.principalId && !member.principalId.includes("@") && !member.principalId.includes(":"))
+    return member.principalId;
+  return undefined;
 }
 
 export function personKeys(member: RosterPerson | null | undefined, rawId: string): Set<string> {

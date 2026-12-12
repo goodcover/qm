@@ -1,3 +1,5 @@
+import { assertReviewFits, type AutoPilotTurn } from "../src/auto-pilot/service.ts";
+import type { ReviewRecord } from "../src/auto-pilot/review.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync } from "node:fs";
@@ -51,6 +53,7 @@ interface CtxOpts {
   provision?: () => Promise<SandboxHandle>;
   runId?: string;
   splitEnv?: Record<string, string>;
+  autoPilot?: Pick<AutoPilotTurn, "store" | "ask">;
 }
 
 function fileSandbox(files: Array<{ path: string; data: Uint8Array }>): Sandbox {
@@ -83,6 +86,7 @@ function ctx(deploy: DeployService, opts: CtxOpts = {}) {
     deploy,
     acl: {} as never,
     createdBy: "U1",
+    ...(opts.autoPilot ? { autoPilot: opts.autoPilot } : {}),
     ...(opts.runId ? { runId: opts.runId } : {}),
     ...(opts.splitEnv
       ? { actingSlackUserId: "U1", layerAuth: { credentialPaths: [], splitEnvTemplates: [opts.splitEnv] } }
@@ -696,4 +700,41 @@ test("publish drops git metadata on the per-file fallback path too", async () =>
     (await s.deployStore.treeOf(d.id, 1))?.map((f) => f.path),
     ["server.js"],
   );
+});
+
+test("publish reviews mixed-density app assets together before clearing the exact bundle", async () => {
+  const { deploy, captured } = spyDeploy();
+  const records = new Map<string, ReviewRecord>();
+  const store = {
+    get: async (id: string) => records.get(id) ?? null,
+    put: async (id: string, value: ReviewRecord) => void records.set(id, value),
+    update: async () => null,
+  };
+  const files = [
+    ...appFile(),
+    ...appFile("public/generated.txt", "!@#$%^&*()_+{}\n".repeat(5_000)),
+    ...appFile(
+      "public/help.txt",
+      "The application connects the user to their workspace.\n".repeat(6_000) + "End of help",
+    ),
+  ];
+  const prompts: string[] = [];
+  const ask = async (system: string, prompt: string) => {
+    assertReviewFits(system, prompt, 200_000);
+    prompts.push(prompt);
+    return { answer: '{"verdict": "accept", "findings": []}', model: "m" };
+  };
+  const tc = ctx(deploy, { files, autoPilot: { store, ask } });
+  const publish = () => tc.publish({ entrypoint: "node server.js", name: "gated-app" });
+
+  await assert.rejects(publish(), (error: Error) => error.message.includes("has no review recorded by QM"));
+  assert.equal(captured(), undefined);
+  const outcome = await tc.autoPilot!.review({ publishDir: "." });
+  assert.equal(outcome.record.verdict, "accept");
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0]!.includes("!@#$%^&*()_+{}") && prompts[0]!.includes("End of help"));
+  assert.equal((await publish()).version, 1);
+  assert.deepEqual(captured()?.files, files);
+  files[2]!.data = bytes("Changed since review");
+  await assert.rejects(publish(), /has no review recorded by QM/);
 });

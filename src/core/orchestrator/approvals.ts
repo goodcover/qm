@@ -15,11 +15,13 @@ import type {
 import type { AuditEvent } from "../../audit/audit-log.ts";
 import type { SessionWriter } from "../../sessions/session-store.ts";
 import { principalEntitledToScope } from "../../resolution/context-filter.ts";
-import { errMessage, reportFailure } from "../../util/errors.ts";
+import { errMessage, reportFailure, swallowAs } from "../../util/errors.ts";
+import { deleteApprovalCards } from "../../surfaces/approval-store.ts";
 import { headSlice } from "../../util/text.ts";
 import { approvalGrantId, replayableRequest } from "./turn-helpers.ts";
 import type { OrchestratorDeps, OrchestratorInput } from "./types.ts";
 import { approvalCardId, approvedCallId } from "../approval-id.ts";
+import { canonicalJson } from "../../../cli/src/canonical-json.ts";
 import { redactCommandSecrets } from "../../sandbox/exec-process-session.ts";
 import { isSensitiveKey, redactSecrets } from "../../../plugins/chassis/src/redact-secrets.ts";
 
@@ -36,14 +38,23 @@ export function newApprovalRecord(
   fields: Omit<PendingApprovalRecord, "createdAt" | "request">,
   input: OrchestratorInput,
   allowed: ApprovalGrantModes,
+  personAuthority: boolean,
 ): PendingApprovalRecord {
   const { grantModes, ...rest } = fields;
+  const linkedWebContinuation =
+    input.linkedWebContinuation === true && fields.kind !== "input" && input.runId
+      ? { sourceRunId: input.runId }
+      : input.linkedWebContinuation;
   return {
     ...(Object.fromEntries(
       Object.entries(rest).filter(([, value]) => value !== undefined && value !== ""),
     ) as typeof rest),
     createdAt: Date.now(),
-    request: replayableRequest(input),
+    request: {
+      ...replayableRequest(input),
+      ...(linkedWebContinuation ? { linkedWebContinuation } : {}),
+    },
+    ...(personAuthority ? { personAuthority } : {}),
     ...grantModesWithin(allowed, grantModes),
   };
 }
@@ -51,6 +62,7 @@ export function newApprovalRecord(
 export function approvalView(requestId: string, record: PendingApprovalRecord): PendingApproval {
   return {
     requestId,
+    sessionId: record.sessionId,
     command: record.command,
     reason: record.reason ?? "requires approval",
     blocksInput: record.blocksInput !== false,
@@ -83,6 +95,11 @@ export function visibleCall(record: Pick<PendingApprovalRecord, "call">): Pick<P
 
 const APPROVED_CALL_RAN_NOTE =
   "The requesting human approved the pending call, and QM has already attempted it exactly as approved; its result, or the error that stopped it, is recorded just before this message. Do not call it again. Continue the original task from that result. All other permission and screening checks remain in force.";
+
+const approvedCallsRanNote = (count: number): string =>
+  count < 2
+    ? APPROVED_CALL_RAN_NOTE
+    : `The requesting human approved ${count} pending calls together, and QM has already attempted each one exactly as approved; each result, or the error that stopped it, is recorded just before this message. Do not make any of those calls again. Continue the original task from those results. All other permission and screening checks remain in force.`;
 
 export const APPROVAL_DECISION_SIGNAL_TEXT = "[approval decision]";
 
@@ -186,14 +203,17 @@ export async function withdrawCallApprovals(
   actorId: string,
   card: string,
   audit: ApprovalAudit,
+  deliveries?: Parameters<typeof deleteApprovalCards>[0],
 ): Promise<{ withdrawn: string[] }> {
   const cardId = card.trim().toLowerCase();
   const rows = await pending.selectEntries({ where: { field: "sessionId", anyOfFold: [sessionId] } });
   const withdrawn: string[] = [];
+  const closed: Array<[string, PendingApprovalRecord]> = [];
   for (const [requestId, record] of rows) {
     if (approvalRefusal(record, sessionId, actorId) || !record.call) continue;
     if (approvalCardId(record.approvalKey ?? "") !== cardId) continue;
     if (!(await pending.take(requestId))) continue;
+    closed.push([requestId, record]);
     withdrawn.push(record.summary ?? record.command);
     audit({
       action: "command_approval.withdraw",
@@ -202,7 +222,24 @@ export async function withdrawCallApprovals(
       detail: JSON.stringify({ requestId }),
     });
   }
+  if (deliveries) await deleteApprovalCards(deliveries, closed).catch(swallowAs("approvals: delete cards", undefined));
   return { withdrawn };
+}
+
+function approvalCall(record: PendingApprovalRecord): string | undefined {
+  if (record.kind === "input") return undefined;
+  return canonicalJson([record.command, record.approvalKey ?? null, record.screenedOutput ?? null]);
+}
+
+export async function supersedeEarlierApprovals(
+  pending: DurableMap<PendingApprovalRecord>,
+  requestId: string,
+  record: PendingApprovalRecord,
+): Promise<void> {
+  const call = approvalCall(record);
+  if (!call) return;
+  const rows = await pending.selectEntries({ where: { field: "sessionId", anyOfFold: [record.sessionId] } });
+  for (const [id, earlier] of rows) if (id !== requestId && approvalCall(earlier) === call) await pending.take(id);
 }
 
 export interface EarlierApprovals {
@@ -453,9 +490,18 @@ export async function applyTurnApprovals(
       detail: JSON.stringify({ requestId: call.requestId, attempt: input.attempt }),
     });
   }
-  const recovered = !!input.approval && earlier?.decided.has(input.approval.requestId) === true;
-  if (earlier?.unstarted.length || recovered) turnEvents.push(APPROVED_CALL_RAN_NOTE);
-  if (input.approval && !recovered) return decideApproval(turn, decisions, input.approval);
+  const asked = input.approval ? [input.approval.requestId, ...(input.approval.also ?? [])] : [];
+  const undecided = asked.filter((requestId) => !earlier?.decided.has(requestId));
+  let proceeds = undecided.length < asked.length;
+  let refusal: TurnResult | undefined;
+  for (const requestId of undecided) {
+    const outcome = await decideApproval(turn, decisions, { ...input.approval!, requestId });
+    if (outcome) refusal ??= outcome;
+    else proceeds = true;
+  }
+  if (refusal && !proceeds) return refusal;
+  if (approvedCalls.length || undecided.length < asked.length)
+    turnEvents.push(approvedCallsRanNote(approvedCalls.length));
   if (input.declinePendingApprovals && !input.approval) await declinePendingOnReply(turn, decisions);
   return undefined;
 }
@@ -641,7 +687,6 @@ async function approveDecision(
     status: "ok",
   });
   if (call) approvedCalls.push(call);
-  if (call) turnEvents.push(APPROVED_CALL_RAN_NOTE);
   else
     turnEvents.push(
       releasesQuarantinedContent(p)

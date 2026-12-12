@@ -9,9 +9,9 @@ import { errMessage } from "../../util/errors.ts";
 import { sendJson } from "../http.ts";
 import { isObj } from "./shared.ts";
 import { notifyOwnerOfCronEdit } from "../../triggers/edit-notice.ts";
-import { administersCron, cronTaskRewrite } from "../control-service.ts";
+import { administersCron, cronTaskRewrite, retiresCron } from "../control-service.ts";
 import { CRON_PATCH_NOTHING_TO_CHANGE } from "../control-service.ts";
-import { tenantOf, withActor, type ApiCtx, type Route } from "./route.ts";
+import { tenantOf, withActor, withInternalAudience, type ApiCtx, type Route } from "./route.ts";
 
 function defaultTimezoneFor(capability: CapabilityClaims | null): string {
   return typeof capability?.timezone === "string" && capability.timezone.trim()
@@ -63,7 +63,11 @@ function exactText(b: CapabilityCronBody): string | undefined {
   return undefined;
 }
 
-async function gateSourceCron(ctx: ApiCtx, id: string): Promise<Cron | null> {
+async function gateSourceCron(
+  ctx: ApiCtx,
+  id: string,
+  mayAct: (app: ApiCtx["app"], cron: Cron, actor: { actorId: string }) => Promise<boolean> = administersCron,
+): Promise<Cron | null> {
   const { res, app, url } = ctx;
   const cron = await app.getCron(id);
   if (!cron) {
@@ -71,7 +75,7 @@ async function gateSourceCron(ctx: ApiCtx, id: string): Promise<Cron | null> {
     return null;
   }
   const principalId = url.searchParams.get("principalId");
-  if (principalId && (await administersCron(app, cron, { actorId: principalId }))) return cron;
+  if (principalId && (await mayAct(app, cron, { actorId: principalId }))) return cron;
   sendJson(res, 404, { error: "not_found" });
   return null;
 }
@@ -96,6 +100,8 @@ function isCronPatch(b: unknown): b is {
   title?: string;
   task?: string;
   action?: string;
+  text?: string;
+  message?: string;
   schedule?: unknown;
   enabled?: boolean;
   archived?: boolean;
@@ -104,20 +110,15 @@ function isCronPatch(b: unknown): b is {
 } {
   if (!isObj(b) || !isCronRuntime(b.runtime)) return false;
   if (!hasCronPatchFields(b)) return true;
-  const hasTitle = b.title !== undefined;
-  const hasAction = b.action !== undefined;
-  const hasTask = b.task !== undefined;
-  const hasSchedule = b.schedule !== undefined;
-  const hasEnabled = b.enabled !== undefined;
-  const hasArchived = b.archived !== undefined;
-  const hasUnfurlLinks = b.unfurlLinks !== undefined;
-  if (hasTitle && typeof b.title !== "string") return false;
-  if (hasAction && typeof b.action !== "string") return false;
-  if (hasTask && typeof b.task !== "string") return false;
-  if (hasEnabled && typeof b.enabled !== "boolean") return false;
-  if (hasArchived && typeof b.archived !== "boolean") return false;
-  if (hasUnfurlLinks && typeof b.unfurlLinks !== "boolean") return false;
-  if (hasSchedule && userScheduleFromBody(b.schedule) === null) return false;
+  if (b.title !== undefined && typeof b.title !== "string") return false;
+  if (b.action !== undefined && typeof b.action !== "string") return false;
+  if (b.task !== undefined && typeof b.task !== "string") return false;
+  if (b.text !== undefined && typeof b.text !== "string") return false;
+  if (b.message !== undefined && typeof b.message !== "string") return false;
+  if (b.enabled !== undefined && typeof b.enabled !== "boolean") return false;
+  if (b.archived !== undefined && typeof b.archived !== "boolean") return false;
+  if (b.unfurlLinks !== undefined && typeof b.unfurlLinks !== "boolean") return false;
+  if (b.schedule !== undefined && userScheduleFromBody(b.schedule) === null) return false;
   if (b.session !== undefined && typeof b.session !== "boolean") return false;
   return true;
 }
@@ -128,6 +129,8 @@ function hasCronPatchFields(b: Record<string, unknown>): boolean {
     b.title !== undefined ||
     b.action !== undefined ||
     b.task !== undefined ||
+    b.text !== undefined ||
+    b.message !== undefined ||
     b.schedule !== undefined ||
     b.enabled !== undefined ||
     b.archived !== undefined ||
@@ -229,10 +232,11 @@ async function listCrons(ctx: ApiCtx): Promise<void> {
   if (!viewer) return sendJson(res, 400, { error: "bad_request", message: "viewer required" });
   const { owned, visible } = await app.listCronsForViewer(viewer);
   const admits = await app.cronAdministration(tenantOf(ctx), { actorId: viewer }, [...owned, ...visible]);
-  const decorate = (cron: Cron, i: number) => ({
-    ...cron,
-    permission: admits[i] ? "manage" : "read",
-  });
+  const permission = (i: number) => {
+    if (admits[i]) return "manage";
+    return i < owned.length ? "retire" : "read";
+  };
+  const decorate = (cron: Cron, i: number) => ({ ...cron, permission: permission(i) });
   return sendJson(res, 200, {
     crons: owned.map((cron, i) => decorate(cron, i)),
     visible: visible.map((cron, i) => decorate(cron, owned.length + i)),
@@ -248,7 +252,7 @@ function toggleCron(enabled: boolean): (ctx: ApiCtx) => Promise<void> {
       if (!r.ok) return sendJson(res, CRON_ERROR_STATUS[r.code] ?? 400, { error: r.code, message: r.message });
       return sendJson(res, 200, { ok: true });
     }
-    const cron = await gateSourceCron(ctx, id);
+    const cron = await gateSourceCron(ctx, id, enabled ? administersCron : retiresCron);
     if (!cron) return;
     if (enabled) return patchCronAsPerson(ctx, cron, { enabled: true, archived: false });
     await app.setCronEnabled(id, false);
@@ -324,7 +328,7 @@ async function cronRuns(ctx: ApiCtx): Promise<void> {
 }
 
 const CRON_PATCH_BAD_REQUEST =
-  "expected a cron patch: title (string), task (string), schedule, enabled (boolean), archived (boolean), unfurlLinks (boolean), and/or session (boolean)";
+  "expected a cron patch: title (string), task (string), text (string), schedule, enabled (boolean), archived (boolean), unfurlLinks (boolean), and/or session (boolean)";
 
 async function cronById(ctx: ApiCtx): Promise<void> {
   const { res, app, url, pathname, method, body, capability } = ctx;
@@ -350,13 +354,15 @@ async function cronById(ctx: ApiCtx): Promise<void> {
     }
     const schedule =
       body.schedule !== undefined ? userScheduleFromBody(body.schedule, defaultTimezoneFor(capability))! : undefined;
-    const task = body.action ?? body.task;
+    const task = taskText(body);
+    const text = exactText(body);
     const r = await ctx.deps.control.patchCron(
       id,
       {
         ...(body.runtime !== undefined ? { runtime: body.runtime } : {}),
         ...(body.title !== undefined ? { title: body.title } : {}),
         ...(task !== undefined ? { action: task } : {}),
+        ...(text !== undefined ? { text } : {}),
         ...(schedule !== undefined ? { schedule } : {}),
         ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
         ...(body.archived !== undefined ? { archived: body.archived } : {}),
@@ -374,7 +380,7 @@ async function cronById(ctx: ApiCtx): Promise<void> {
     if (!cron) return;
     return sendJson(res, 200, { cron });
   }
-  const cron = await gateSourceCron(ctx, id);
+  const cron = await gateSourceCron(ctx, id, method === "DELETE" ? retiresCron : administersCron);
   if (!cron) return;
   if (method === "DELETE") {
     const editor = url.searchParams.get("principalId")!;
@@ -438,7 +444,7 @@ async function patchCronAsPerson(ctx: ApiCtx, cron: Cron, body: unknown): Promis
           ...(body.enabled !== undefined ? [`enabled=${body.enabled}`] : []),
           ...(body.archived !== undefined ? [`archived=${body.archived}`] : []),
         ],
-        ...(schedule !== undefined ? { detail: { schedule } } : {}),
+        detail: { before: cron, ...(schedule !== undefined ? { schedule } : {}) },
       });
     return sendJson(res, 200, { cron: updated ?? null });
   } catch (e) {
@@ -447,23 +453,25 @@ async function patchCronAsPerson(ctx: ApiCtx, cron: Cron, body: unknown): Promis
 }
 
 export const cronRoutes: ReadonlyArray<Route<ApiCtx>> = [
-  { method: "POST", path: "/v1/crons", actor: "body.createdBy", auth: "either", handle: createCron },
-  { method: "GET", path: "/v1/crons", browser: true, actor: "query.viewer", auth: "either", handle: listCrons },
   { method: "POST", path: "/v1/crons/:id/note", auth: "either", handle: noteCron },
-  ...withActor("query.principalId", [
-    { method: "POST", path: "/v1/crons/:id/disable", browser: true, auth: "either", handle: toggleCron(false) },
-    { method: "POST", path: "/v1/crons/:id/enable", browser: true, auth: "either", handle: toggleCron(true) },
-    { method: "POST", path: "/v1/crons/:id/destination", auth: "either", handle: retargetCron },
-    { method: "POST", path: "/v1/crons/:id/run", browser: true, auth: "either", handle: runCronNow },
-    { method: "GET", path: "/v1/crons/:id/runs", browser: true, auth: "either", handle: cronRuns },
-    {
-      match: (m, p) =>
-        p.startsWith("/v1/crons/") &&
-        !p.slice("/v1/crons/".length).includes("/") &&
-        (m === "GET" || m === "PATCH" || m === "DELETE"),
-      browser: true,
-      auth: "either",
-      handle: cronById,
-    },
+  ...withInternalAudience([
+    { method: "POST", path: "/v1/crons", actor: "body.createdBy", auth: "either", handle: createCron },
+    { method: "GET", path: "/v1/crons", browser: true, actor: "query.viewer", auth: "either", handle: listCrons },
+    ...withActor("query.principalId", [
+      { method: "POST", path: "/v1/crons/:id/disable", browser: true, auth: "either", handle: toggleCron(false) },
+      { method: "POST", path: "/v1/crons/:id/enable", browser: true, auth: "either", handle: toggleCron(true) },
+      { method: "POST", path: "/v1/crons/:id/destination", auth: "either", handle: retargetCron },
+      { method: "POST", path: "/v1/crons/:id/run", browser: true, auth: "either", handle: runCronNow },
+      { method: "GET", path: "/v1/crons/:id/runs", browser: true, auth: "either", handle: cronRuns },
+      {
+        match: (m, p) =>
+          p.startsWith("/v1/crons/") &&
+          !p.slice("/v1/crons/".length).includes("/") &&
+          (m === "GET" || m === "PATCH" || m === "DELETE"),
+        browser: true,
+        auth: "either",
+        handle: cronById,
+      },
+    ]),
   ]),
 ];
