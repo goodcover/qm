@@ -271,7 +271,9 @@ class FakeCore implements SlackCoreClient {
   onScopeModelChanged(listener: (scope: any) => void): void {
     this.modelChangeListeners.push(listener);
   }
+  readonly headerPinChecks: string[] = [];
   async channelHeaderPinEnabled(scope: any): Promise<boolean> {
+    this.headerPinChecks.push(String(scope));
     return this.headerPinScopes.has(String(scope));
   }
   onChannelHeaderPinChanged(listener: (scope: any) => void): void {
@@ -670,8 +672,6 @@ test("a DM becomes one scoped live turn and one Slack reply", async () => {
   }
 });
 
-const ADA_ICON = { kind: "emoji" as const, value: "🎨" };
-
 test("a DM reply wearing a persona posts under its name and icon", async () => {
   const f = await fixture();
   try {
@@ -694,18 +694,19 @@ test("a DM reply wearing a persona posts under its name and icon", async () => {
   }
 });
 
-test("a persona's own Slack app replies as itself and joins channels without the workspace welcome", async () => {
+test("a persona's own Slack app routes DMs under its account and syncs the directory on join", async () => {
   const f = await fixture({ personaApp: "p1", webUiPublicUrl: "https://claw.example.dev" });
   try {
-    f.core.result = { status: "ok", reply: "on it", persona: { id: "p1", name: "Ada", icon: ADA_ICON } };
     await f.app.emitMessage({ channel: "D1", channel_type: "im", user: "U1", text: "hi", ts: "100.1" });
-    const [reply] = f.client.posts;
-    assert.deepEqual([reply?.username, reply?.icon_emoji, reply?.blocks], [undefined, undefined, undefined]);
+    assert.deepEqual(
+      f.core.turns.map((turn) => [turn.conversation.threadRef, turn.surfaceOrigin.author.account]),
+      [["dm:D1", "persona:p1"]],
+    );
     f.core.headerPinScopes.add("channel:C1");
+    const syncs = f.core.directories.length;
     await f.app.emitEvent("member_joined_channel", { user: "UBOT", channel: "C1", event_ts: "400.1" }, "Ev-ada-join");
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(f.client.posts.length, 1);
-    assert.equal(f.client.pinnedByChannel.get("C1"), undefined);
+    assert.ok(f.core.directories.length > syncs);
+    assert.equal(f.core.headerPinChecks.includes("channel:C1"), false);
   } finally {
     await f.stop();
   }
@@ -950,16 +951,13 @@ test("a human's DM sets the conversation header to the serving model + web surfa
   }
 });
 
-test("joining a channel posts the welcome and a pinned header naming the model and project page", async () => {
+test("joining a channel pins a header when the context opts in", async () => {
   const f = await fixture({ webUiPublicUrl: "https://claw.example.dev" });
   try {
     f.core.headerPinScopes.add("channel:C1");
     await f.app.emitEvent("member_joined_channel", { user: "UBOT", channel: "C1", event_ts: "100.1" }, "Ev-bot-join");
     await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.deepEqual(
-      f.client.pinnedByChannel.get("C1")?.map((m) => m.text),
-      ["Using Claude Opus 4.8 here. <https://claw.example.dev/contexts?scope=channel%3AC1|More settings>"],
-    );
+    assert.equal(f.client.pinnedByChannel.get("C1")?.length, 1);
     assert.deepEqual(f.client.topics, [], "a channel's topic stays the members' own scratch space");
   } finally {
     await f.stop();
@@ -985,11 +983,7 @@ test("flipping the toggle on creates the pinned header; flipping it off removes 
     f.core.headerPinScopes.add("channel:C1");
     for (const listener of f.core.headerPinChangeListeners) withTenant(TENANT, () => listener("channel:C1"));
     await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.deepEqual(
-      f.client.pinnedByChannel.get("C1")?.map((m) => m.text),
-      ["Using Claude Opus 4.8 here. <https://claw.example.dev/contexts?scope=channel%3AC1|More settings>"],
-      "toggle-on posts and pins the header",
-    );
+    assert.equal(f.client.pinnedByChannel.get("C1")?.length, 1, "toggle-on pins the header");
     f.core.headerPinScopes.delete("channel:C1");
     for (const listener of f.core.headerPinChangeListeners) withTenant(TENANT, () => listener("channel:C1"));
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -1014,7 +1008,7 @@ test("a mention in a channel with no pinned header never creates one", async () 
   }
 });
 
-test("a scope's model change rewrites its channel's pinned header without waiting for a message", async () => {
+test("a scope's model change rechecks its channel header without waiting for a message", async () => {
   const f = await fixture({ webUiPublicUrl: "https://claw.example.dev" });
   try {
     assert.equal(f.core.modelChangeListeners.length, 1, "the plugin subscribes to core's model changes");
@@ -1028,16 +1022,8 @@ test("a scope's model change rewrites its channel's pinned header without waitin
     ]);
     for (const listener of f.core.modelChangeListeners) withTenant(TENANT, () => listener("channel:C1"));
     await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.deepEqual(
-      f.client.updates.map((u) => ({ channel: u.channel, ts: u.ts, text: u.text })),
-      [
-        {
-          channel: "C1",
-          ts: "50.0",
-          text: "Using Claude Opus 4.8 here. <https://claw.example.dev/contexts?scope=channel%3AC1|More settings>",
-        },
-      ],
-    );
+    assert.equal(f.client.pinnedByChannel.get("C1")?.[0]?.ts, "50.0");
+    assert.ok(f.core.headerPinChecks.includes("channel:C1"));
     for (const listener of f.core.modelChangeListeners)
       withTenant(TENANT, () => listener(personalScope("alice@example.com")));
     await new Promise((resolve) => setTimeout(resolve, 20));

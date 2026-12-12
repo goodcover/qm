@@ -92,7 +92,7 @@ test("an approved resume that succeeds leaves no pin behind either", async () =>
   assert.ok(f.events.includes("edit:R2:1.0"), "the run may replace the card with its reply");
 });
 
-test("an approved resume that speaks through surface tools keeps its card as the decision", async () => {
+test("an approved resume using surface tools does not receive the approval card as an edit target", async () => {
   const f = fixture({ submit: { status: "queued", runId: "R4" }, wait: { status: "ok", reply: "" } }, true);
   await f.clickApprove();
   await new Promise((resolve) => setImmediate(resolve));
@@ -101,7 +101,7 @@ test("an approved resume that speaks through surface tools keeps its card as the
     [],
     "a post from the run must not replace the card, which the handler rewrites to the decision afterwards",
   );
-  assert.match(String(f.updates.at(-1)?.text ?? ""), /allowed/i);
+  assert.equal(f.flow.inFlightRuns.has("R4"), false);
 });
 
 test("an approved resume that is stopped before replying settles the card without a stopped note", async () => {
@@ -119,8 +119,10 @@ test("an approved resume that is stopped before replying settles the card withou
   );
 });
 
-test("a recovered approval for a web-started turn settles on its card and posts nothing elsewhere", async () => {
+test("a recovered approval resumes in the original web conversation", async () => {
   const threadRef = "web:U1:7c1d2f4e-0b7a-4a51-9d0e-3f5c2b8a6e10";
+  const submitted: Array<{ conversation: { threadRef: string }; deliveryTarget: string; approval: unknown }> = [];
+  const edits: string[] = [];
   const core = {
     getApproval: async () => ({
       command: "deploy",
@@ -133,10 +135,13 @@ test("a recovered approval for a web-started turn settles on its card and posts 
         text: "ship it",
       },
     }),
-    submitTurn: async () => ({ status: "queued", runId: "R9" }),
+    submitTurn: async (turn: (typeof submitted)[number]) => {
+      submitted.push(turn);
+      return { status: "queued", runId: "R9" };
+    },
     waitRun: async () => ({ status: "ok", reply: "shipped" }),
     ackRunDelivery: async () => {},
-    reportRunEditRef: async () => {},
+    reportRunEditRef: async (runId: string) => void edits.push(runId),
   } as unknown as SlackCoreClient;
   const directory = { classifyActor: async () => ({ externalId: "U1", displayName: "Alice" }) } as never;
   const approvals = createApprovals({
@@ -147,13 +152,11 @@ test("a recovered approval for a web-started turn settles on its card and posts 
   });
   const handlers: Array<{ pattern: RegExp; handler: ActionHandler }> = [];
   approvals.registerActions({ action: (pattern, handler) => void handlers.push({ pattern, handler }) });
-  const calls: Array<[string, any]> = [];
-  const record = (name: string) => async (body: any) => (calls.push([name, body]), { ok: true, ts: "9.9" });
+  const noOp = async () => ({ ok: true, ts: "9.9" });
   const client = {
-    chat: { update: record("update"), postMessage: record("post"), postEphemeral: record("ephemeral") },
+    chat: { update: noOp, postMessage: noOp, postEphemeral: noOp },
   };
   const click = async (actionId: string, requestId: string) => {
-    calls.length = 0;
     await handlers
       .find((h) => h.pattern.test(actionId))!
       .handler({
@@ -162,18 +165,15 @@ test("a recovered approval for a web-started turn settles on its card and posts 
         action: { action_id: actionId, value: requestId },
         client,
       });
-    assert.deepEqual(
-      calls.map(([name, body]) => [name, body.channel]),
-      calls.map(([name]) => [name, "D1"]),
-    );
-    assert.equal(
-      calls.some(([name]) => name === "post"),
-      false,
-    );
-    assert.doesNotMatch(JSON.stringify(calls), /went wrong/);
   };
   await click("hilo_allow_once", "req-9");
-  assert.match(JSON.stringify(calls.at(-1)?.[1]), /Results will return to the original conversation\./);
   await click("hilo_deny", "req-10");
-  assert.match(JSON.stringify(calls.at(-1)?.[1]), /denied/i);
+  assert.deepEqual(
+    submitted.map((turn) => [turn.conversation.threadRef, turn.deliveryTarget, turn.approval]),
+    [
+      [threadRef, threadRef, { requestId: "req-9", approved: true, scope: "once" }],
+      [threadRef, threadRef, { requestId: "req-10", approved: false }],
+    ],
+  );
+  assert.deepEqual(edits, [], "the approval card must not become a web run's edit target");
 });

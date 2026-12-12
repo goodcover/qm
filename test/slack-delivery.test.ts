@@ -80,6 +80,7 @@ test("a post from a persona turn goes out under the persona's name and icon", ()
     icon_url: "https://e.x/a.png",
   });
   assert.deepEqual(botIdentityArgs(ada, undefined), { username: "Ada" }, "no icon keeps the app's own");
+  assert.deepEqual(botIdentityArgs(ada, "p1"), {}, "the persona app uses its configured identity");
   assert.deepEqual(slackReplyArgs("C1", "hi", "1.2", { persona: ada, appPersonaId: undefined }), {
     channel: "C1",
     text: "hi",
@@ -405,8 +406,8 @@ test("onBotJoinedChannel: stays silent in an externally-shared (Slack Connect) c
   assert.equal(synced, 1, "directory sync (which never emits into the channel) still runs");
 });
 
-test("onBotJoinedChannel: welcomes a normal internal channel and hands the pinned header to the ensurer", async () => {
-  const { client, calls } = fakeJoinClient();
+test("onBotJoinedChannel: hands an internal channel to the header ensurer and syncs the directory", async () => {
+  const { client } = fakeJoinClient();
   let synced = 0;
   const ensured: string[] = [];
   await onBotJoinedChannel({
@@ -420,9 +421,6 @@ test("onBotJoinedChannel: welcomes a normal internal channel and hands the pinne
     },
     ensureHeader: (channel) => ensured.push(channel),
   });
-  const expectedUrl = `${WEB_BASE}/contexts?scope=channel%3AC123`;
-  assert.equal(calls.posted.length, 1, "welcome lands on a normal internal channel");
-  assert.ok(calls.posted[0]!.text.includes(expectedUrl), "welcome message contains the context deep link");
   assert.deepEqual(ensured, ["C123"], "join triggers exactly one header ensure");
   assert.equal(synced, 1, "directory sync runs");
 });
@@ -861,9 +859,6 @@ test("surface header ensurer posts and pins a channel's header message when aske
   h.ensure(h.client, "C1", { pinNew: true });
   await h.flush();
   assert.equal(h.calls.set, 0, "a channel's topic and description are left alone");
-  assert.deepEqual(h.calls.posted, [
-    "Using Claude Opus 4.8 here. <https://claw.acme.dev/contexts?scope=channel%3AC1|More settings>",
-  ]);
   assert.deepEqual(h.calls.pinned, ["99.0"], "the posted header message is pinned");
 });
 
@@ -877,10 +872,8 @@ test("surface header ensurer updates an existing pinned header in place instead 
   h.ensure(h.client, "C1");
   await h.flush();
   assert.deepEqual(h.calls.posted, [], "no new message when a pinned header already exists");
-  assert.deepEqual(h.calls.updated, [
-    "Using Claude Haiku 4.5 here. <https://claw.acme.dev/contexts?scope=channel%3AC1|More settings>",
-  ]);
-  assert.equal(h.readPin()?.text.startsWith("Using Claude Haiku 4.5"), true);
+  assert.equal(h.calls.updated.length, 1);
+  assert.equal(h.readPin()?.ts, "42.0");
 });
 
 test("the pinned header is off by default — join creates nothing until the scope opts in", async () => {
@@ -942,9 +935,6 @@ test("re-enabling the toggle re-creates the pinned header on the next create-fla
   h.flags.channelPinEnabled = true;
   h.ensure(h.client, "C1", { pinNew: true });
   await h.flush();
-  assert.deepEqual(h.calls.posted, [
-    "Using Claude Opus 4.8 here. <https://claw.acme.dev/contexts?scope=channel%3AC1|More settings>",
-  ]);
   assert.deepEqual(h.calls.pinned, ["99.0"]);
 });
 

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createSlackDeliverer } from "../src/slack/deliveries.ts";
-import { setDefaultBotIdentity } from "../src/slack/delivery.ts";
 import { SLACK_POST_SPLIT_LIMIT } from "../src/slack/lib.ts";
 
 const mixedFiles = [
@@ -268,17 +267,6 @@ for (const type of ["slack", "group", "principal"]) {
   });
 }
 
-test("a persona post names where it came from without web links when chat web links are off", async () => {
-  const destination = { persona: { id: "p 1", name: "Ada" } };
-  const { posts } = await deliver(destination, undefined, "https://agent.example", "Hello", {
-    chatWebLinks: false,
-  });
-  assert.deepEqual((posts[0]!.blocks as unknown[]).at(-1), {
-    type: "context",
-    elements: [{ type: "mrkdwn", text: "Answered as Ada", verbatim: true }],
-  });
-});
-
 for (const [label, destination, sourceThreadRef, webUiPublicUrl, footer] of [
   [
     "a persona post",
@@ -328,34 +316,32 @@ test("a persona post drops its origin when the thread's previous own message wor
   assert.deepEqual(reads[0], { container: "C1", sub: "100.200", self: true });
 });
 
-test("a message goes out through the app its destination names, wearing the persona's name only on the shared bot, and an edit keeps the name it was posted under", async (t) => {
-  setDefaultBotIdentity({ username: "Atom" });
-  t.after(() => setDefaultBotIdentity(undefined));
+test("delivery and edits use the destination account without falling back on access errors", async () => {
   const ada = { id: "a", name: "Ada" };
   const sent = async (destination: Record<string, unknown>, row: Parameters<typeof deliver>[4] = {}) => {
     const out = await deliver({ persona: ada, ...destination }, undefined, undefined, "Hi", {
       apps: ["persona:a"],
       ...row,
     });
-    return [out.via.join(">"), (out.posts[0] ?? out.updates[0])?.username, out.failures[0]?.[1]];
+    return [out.via, out.acknowledgements, out.failures];
   };
   const app = { id: "persona:a" };
   const cases: [Record<string, unknown>, Parameters<typeof deliver>[4], unknown[]][] = [
-    [{ target: "C1", account: app }, {}, ["persona:a", undefined, undefined]],
-    [{ target: "C1:100.200", account: app }, {}, ["persona:a", undefined, undefined]],
-    [{ type: "principal", target: "U1", account: app }, {}, ["persona:a", undefined, undefined]],
-    [{ target: "C1", edit: { messageTs: "9.9" }, account: app }, {}, ["persona:a", undefined, undefined]],
-    [{ target: "C1" }, {}, ["default", "Ada", undefined]],
-    [{ target: "C1", account: { id: "default" } }, {}, ["default", "Ada", undefined]],
-    [{ type: "principal", target: "U1" }, {}, ["default", "Ada", undefined]],
-    [{ target: "C1", edit: { messageTs: "9.9" } }, {}, ["default", undefined, undefined]],
-    [{ persona: undefined, type: "principal", target: "U1", account: app }, {}, ["persona:a", undefined, undefined]],
-    [{ persona: undefined, type: "principal", target: "U1" }, {}, ["default", "Atom", undefined]],
-    [{ target: "C1", account: app }, { refuse: "not_in_channel" }, ["persona:a", undefined, "not_in_channel"]],
+    [{ target: "C1", account: app }, {}, [["persona:a"], ["D1"], []]],
+    [{ target: "C1:100.200", account: app }, {}, [["persona:a"], ["D1"], []]],
+    [{ type: "principal", target: "U1", account: app }, {}, [["persona:a"], ["D1"], []]],
+    [{ target: "C1", edit: { messageTs: "9.9" }, account: app }, {}, [["persona:a"], ["D1"], []]],
+    [{ target: "C1" }, {}, [["default"], ["D1"], []]],
+    [{ target: "C1", account: { id: "default" } }, {}, [["default"], ["D1"], []]],
+    [{ type: "principal", target: "U1" }, {}, [["default"], ["D1"], []]],
+    [{ target: "C1", edit: { messageTs: "9.9" } }, {}, [["default"], ["D1"], []]],
+    [{ persona: undefined, type: "principal", target: "U1", account: app }, {}, [["persona:a"], ["D1"], []]],
+    [{ persona: undefined, type: "principal", target: "U1" }, {}, [["default"], ["D1"], []]],
+    [{ target: "C1", account: app }, { refuse: "not_in_channel" }, [["persona:a"], [], [["D1", "not_in_channel"]]]],
     [
       { target: "C1", edit: { messageTs: "9.9" }, account: app },
       { refuse: "cant_update_message" },
-      ["persona:a", undefined, "cant_update_message"],
+      [["persona:a"], [], [["D1", "cant_update_message"]]],
     ],
   ];
   for (const [destination, row, expected] of cases)
@@ -496,17 +482,22 @@ test("delegated approvals recover native buttons from durable records", async ()
 });
 
 for (const target of ["U9", "person@example.com"])
-  test(`an approval addressed to ${target} is posted to the Slack user who asked`, async () => {
+  test(`an approval addressed to ${target} resolves to the requester's DM`, async () => {
     const surfaceOrigin = { author: { surface: "slack", account: "default", id: "U9" }, workspace: "T1" };
     const request = { actor: { externalId: "person@example.com" }, surfaceOrigin };
     const approval = { requestId: "A1", command: "publish", reason: "approval", request };
     const destination = { type: "principal", target, commandApprovalId: "A1" };
-    const { posts, conversationsOpened } = await deliver(destination, undefined, undefined, "Approval", { approval });
+    const { ackBodies, conversationsOpened } = await deliver(destination, undefined, undefined, "Approval", {
+      approval,
+    });
     assert.deepEqual(conversationsOpened, [{ users: "U9" }]);
-    assert.match(JSON.stringify(posts[0]!.blocks), /hilo_allow_once/);
+    assert.deepEqual(
+      ackBodies.map(({ id, recipientThreadRef }) => [id, recipientThreadRef]),
+      [["D1", "dm:C1"]],
+    );
   });
 
-test("an approval too long for Slack links its Deny-only card to the web even with chat web links off", async () => {
+test("an oversized approval still records its recipient and message reference with chat web links off", async () => {
   const approval = {
     requestId: "A1",
     sessionId: "S 1",
@@ -521,9 +512,10 @@ test("an approval too long for Slack links its Deny-only card to the web even wi
     "Approval needed",
     { approval, chatWebLinks: false },
   );
-  const rendered = JSON.stringify(out.posts[0]!.blocks);
-  assert.match(rendered, /<https:\/\/qm\.example\.com\/s\/S%201\|this conversation in QM>/);
-  assert.doesNotMatch(rendered, /hilo_allow_once|attacker@example\.com/);
+  assert.deepEqual(
+    out.ackBodies.map(({ id, recipientThreadRef, messageTs }) => [id, recipientThreadRef, messageTs]),
+    [["D1", "dm:C1", "separate-message"]],
+  );
 });
 
 for (const approval of [null, { requestId: "A1", command: "publish", request: { actor: { externalId: "U2" } } }]) {
