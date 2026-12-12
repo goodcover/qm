@@ -275,7 +275,7 @@ function headersFor(
   };
 }
 
-export const TRUNCATED_MARK = "[truncated]";
+const TRUNCATED_MARK = "[truncated]";
 
 export function toolSummary(description: string, maxChars: number): string {
   const whole = snippet(description, Number.POSITIVE_INFINITY);
