@@ -67,7 +67,9 @@ export interface DeployInput extends RedeployInput {
 }
 
 export type Reach =
-  { status: "ok"; id: string; endpoint: DeployEndpoint } | { status: "denied" } | { status: "not_found" };
+  | { status: "ok"; id: string; endpoint: DeployEndpoint; embedAncestors?: string[] }
+  | { status: "denied" }
+  | { status: "not_found" };
 
 type PublishedAppWithLiveEdit = PublishedApp & { liveEdit?: LiveEditSaved };
 
@@ -914,7 +916,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       const endpoint = await liveEndpoint(d);
       if (!endpoint) return { status: "not_found" };
       await deps.deployStore.touch(d.id, Date.now()).catch((e) => swallow("deploy reach touch", e));
-      return { status: "ok", id: d.id, endpoint };
+      return { status: "ok", id: d.id, endpoint, embedAncestors: d.embedAncestors };
     },
 
     async appLogs(idOrName, opts): Promise<string | null> {

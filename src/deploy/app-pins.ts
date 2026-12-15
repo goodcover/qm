@@ -59,7 +59,7 @@ const pinId = (pin: AppPin): string => pin.appId ?? `seed:${pin.seed}`;
 const titleOf = (app: PublishedApp): string => app.displayName ?? app.name ?? app.id;
 const docKey = (person: string): string => person.trim().toLowerCase();
 
-function embeddable(app: PublishedApp, origins: readonly string[]): boolean {
+export function embeddable(app: Pick<PublishedApp, "embedAncestors">, origins: readonly string[]): boolean {
   return origins.every((origin) => app.embedAncestors?.includes(origin));
 }
 

@@ -36,6 +36,8 @@ import { appSubdomainUrlOf, isPublicApp } from "../../deploy/deploy-store.ts";
 import { canonicalPerson } from "../../directory/person.ts";
 import { ICON_HINT, validIcon } from "../../util/icon.ts";
 import { EMBED_ANCESTORS_HINT, parseEmbedAncestors } from "../../deploy/embed-ancestors.ts";
+import { embeddable } from "../../deploy/app-pins.ts";
+import { webUiOrigins } from "../../deploy/seeded-apps.ts";
 import { proxyHeaders } from "../../util/http-proxy.ts";
 import { relayWebSocket } from "../../../plugins/chassis/src/websocket-relay.ts";
 import { appGitParts, isAppGitRoute } from "../../../plugins/chassis/src/app-git.ts";
@@ -122,6 +124,9 @@ async function proxyApp(ctx: BaseCtx): Promise<void> {
     }
   }
   const reach = await app.reachApp(id, principal);
+  const webOrigins = webUiOrigins(deps.publicWebUrl);
+  if (reach.status === "ok" && webOrigins.length && embeddable(reach, webOrigins))
+    res.setHeader("x-frame-options", "SAMEORIGIN");
   return proxyReach(ctx, reach, subPath, principal);
 }
 
