@@ -384,7 +384,7 @@ test("/d/ proxy lets QM frame an eligible app's own responses, never core's gate
       },
     }),
   } as unknown as App;
-  const core = { ...testCore(), publicWebUrl: "https://qm.example.com", deployDialTimeoutMs: 100 };
+  const core = { ...testCore(), publicWebUrl: "https://qm.example.com", deployDialTimeoutMs: 200 };
   const server = createInsecureTestServer(app, core).listen(0);
   const framing = async (path: string, accept = "application/json") => {
     const res = await fetch(`http://localhost:${(server.address() as AddressInfo).port}/d/${path}`, {

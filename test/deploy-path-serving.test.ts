@@ -134,13 +134,14 @@ test("the portal lets QM frame a /d/ app only when the app allows the QM origin,
   const qm = { signingSecret, publicWebUrl: "https://qm.example.com" };
   const open = await fixture(qm);
   const strict = await fixture(qm, undefined, { "x-frame-options": "DENY" });
+  const cspStrict = await fixture(qm, undefined, { "content-security-policy": "frame-ancestors 'none'" });
   const unconfigured = await fixture({ signingSecret });
   const framing = async (f: typeof open) =>
     (await framedThroughPortal(f.port, signingSecret)).headers["x-frame-options"];
   try {
     await open.app.setAppEmbedAncestors(open.published.id, ["https://other.example.com"]);
     assert.equal(await framing(open), "DENY", "allowing another site does not let QM frame it");
-    for (const f of [open, strict, unconfigured])
+    for (const f of [open, strict, cspStrict, unconfigured])
       await f.app.setAppEmbedAncestors(f.published.id, ["https://qm.example.com", "https://other.example.com"]);
     const pinned = await framedThroughPortal(open.port, signingSecret);
     assert.equal(pinned.headers["x-frame-options"], "SAMEORIGIN");
@@ -148,9 +149,10 @@ test("the portal lets QM frame a /d/ app only when the app allows the QM origin,
     const identity = open.seen.at(-1)!["x-portal-identity"];
     assert.equal(viewerOf(identity, viewerIdentityKey(signingSecret, open.published.id)), "alice@example.com");
     assert.equal(await framing(strict), "DENY", "the app's own stricter header wins");
+    assert.equal(await framing(cspStrict), "DENY", "the app's own frame-ancestors wins");
     assert.equal(await framing(unconfigured), "DENY", "without an https QM origin nothing is framable");
   } finally {
-    await Promise.all([open, strict, unconfigured].map((f) => f.close()));
+    await Promise.all([open, strict, cspStrict, unconfigured].map((f) => f.close()));
   }
 });
 
