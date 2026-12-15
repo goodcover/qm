@@ -125,9 +125,8 @@ async function proxyApp(ctx: BaseCtx): Promise<void> {
   }
   const reach = await app.reachApp(id, principal);
   const webOrigins = webUiOrigins(deps.publicWebUrl);
-  if (reach.status === "ok" && webOrigins.length && embeddable(reach, webOrigins))
-    res.setHeader("x-frame-options", "SAMEORIGIN");
-  return proxyReach(ctx, reach, subPath, principal);
+  const framable = reach.status === "ok" && webOrigins.length > 0 && embeddable(reach, webOrigins);
+  return proxyReach(ctx, reach, subPath, principal, framable ? "portal-embeddable" : "portal");
 }
 
 function adminAppProxyParts(pathname: string): { id: string; subPath: string } | null {
@@ -241,7 +240,7 @@ function cspMentionsFrameAncestors(value: string | string[] | undefined): boolea
   return (Array.isArray(value) ? value : [value]).some((v) => /frame-ancestors/i.test(v));
 }
 
-type AppProxyOrigin = "portal" | { frameAncestors: readonly string[] };
+type AppProxyOrigin = "portal" | "portal-embeddable" | { frameAncestors: readonly string[] };
 
 function gatewaySafeResponseHeaders(
   headers: Record<string, string | string[] | number | undefined>,
@@ -264,10 +263,11 @@ function gatewaySafeResponseHeaders(
     else delete out["set-cookie"];
   }
   delete out["clear-site-data"];
-  if (origin === "portal") delete out["service-worker-allowed"];
-  const frameAncestors = origin === "portal" ? undefined : origin.frameAncestors;
-  if (frameAncestors?.length && !out["x-frame-options"] && !cspMentionsFrameAncestors(out["content-security-policy"])) {
-    const directive = frameAncestorsDirective(frameAncestors);
+  if (typeof origin === "string") delete out["service-worker-allowed"];
+  if (out["x-frame-options"] || cspMentionsFrameAncestors(out["content-security-policy"])) return out;
+  if (origin === "portal-embeddable") out["x-frame-options"] = "SAMEORIGIN";
+  else if (origin !== "portal" && origin.frameAncestors.length) {
+    const directive = frameAncestorsDirective(origin.frameAncestors);
     const existing = out["content-security-policy"];
     out["content-security-policy"] = existing
       ? [...(Array.isArray(existing) ? existing : [existing]), directive]
@@ -443,7 +443,7 @@ function proxyReachHttp2(
       armThrottleShield(`${host}:${port}`, Number(responseHeaders[":status"] ?? 0), up);
       const status = Number(responseHeaders[":status"] ?? 502);
       const safeHeaders = gatewaySafeResponseHeaders(responseHeaders, appOrigin);
-      if (appOrigin !== "portal") res.removeHeader("content-security-policy");
+      if (typeof appOrigin !== "string") res.removeHeader("content-security-policy");
       res.writeHead(status, safeHeaders);
       relayStream(up, res, { end: false });
     });
@@ -611,7 +611,7 @@ async function proxyReach(
       markUpstreamUp(upstreamKey);
       armThrottleShield(upstreamKey, upRes.statusCode ?? 0, upRes);
       const headers = gatewaySafeResponseHeaders(upRes.headers, appOrigin);
-      if (appOrigin !== "portal") res.removeHeader("content-security-policy");
+      if (typeof appOrigin !== "string") res.removeHeader("content-security-policy");
       res.writeHead(upRes.statusCode ?? 502, headers);
       relayStream(upRes, res);
     },
