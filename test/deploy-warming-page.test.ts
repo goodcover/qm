@@ -5,7 +5,6 @@ import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createInsecureTestServer } from "../src/api/server.ts";
 import type { App } from "../src/api/app.ts";
-import { freePort } from "../scripts/dev/lib/proc.ts";
 import { testCore } from "./support/build-app.ts";
 
 function appWith(endpoint: Record<string, unknown>): App {
@@ -43,21 +42,6 @@ test("/d/ proxy serves the warming page to a browser navigation when the app han
     for (const s of held) s.destroy();
     await new Promise<void>((r) => server.close(() => r()));
     await new Promise<void>((r) => upstream.close(() => r()));
-  }
-});
-
-test("/d/ proxy serves the warming page to a browser navigation when the app refuses connections", async () => {
-  const upstreamPort = await freePort();
-
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), testCore());
-  server.listen(0);
-  const base = `http://localhost:${(server.address() as AddressInfo).port}`;
-  try {
-    const res = await fetch(`${base}/d/some-id/`, { headers: { accept: "text/html" } });
-    assert.equal(res.status, 503);
-    assert.match(await res.text(), /starting up/i);
-  } finally {
-    await new Promise<void>((r) => server.close(() => r()));
   }
 });
 

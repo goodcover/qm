@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer as createHttpServer, request as httpRequest } from "node:http";
+import { createServer as createHttpServer, request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo, Server } from "node:net";
 import { createApp } from "../src/api/app.ts";
-import { createInsecureTestServer } from "../src/api/server.ts";
+import { createInsecureTestServer, createServer } from "../src/api/server.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { viewerIdentityKey } from "../src/deploy/access-token.ts";
+import { proxyToApp } from "../plugins/portal/src/proxy.ts";
 import { createDeployStore } from "../src/deploy/deploy-store.ts";
 import { createDeployService } from "../src/deploy/deploy-service.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
@@ -21,6 +24,9 @@ import { companyTest } from "./support/app-handle.ts";
 import { testCore } from "./support/build-app.ts";
 
 const auditLog = { record() {}, events: async () => [], tail: async () => [] };
+const { viewerOf } = (await import(new URL("../apps-seed/calendar/server.mjs", import.meta.url).href)) as {
+  viewerOf: (header: unknown, key: string) => string | null;
+};
 
 function httpGet(
   port: number,
@@ -43,7 +49,9 @@ async function fixture(
   upstreamContentType = "text/html; charset=utf-8",
   upstreamHeaders: Record<string, string> = {},
 ) {
-  const upstream = createHttpServer((_req, res) => {
+  const seen: IncomingHttpHeaders[] = [];
+  const upstream = createHttpServer((req, res) => {
+    seen.push(req.headers);
     res.writeHead(200, { "content-type": upstreamContentType, ...upstreamHeaders });
     res.end("UPSTREAM OK");
   });
@@ -70,21 +78,44 @@ async function fixture(
     sessions: createPostgresSessionStore(backings.databaseUrl),
     identity: createIdentityService(testMap(), { externalMembers: testMap() }),
   } as unknown as Parameters<typeof createApp>[0]);
-  await app.deploy({
+  const published = await app.deploy({
     ownerScopeId: scopeId("personal", "alice@example.com"),
     createdBy: "alice@example.com",
     entrypoint: "x",
     files: [],
     name: "mysite",
   });
-  const server = createInsecureTestServer(app, { ...testCore(), ...deps });
+  const options = { ...testCore(), ...deps };
+  const server = deps.signingSecret
+    ? createServer(app, { ...options, replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()) })
+    : createInsecureTestServer(app, options);
   server.listen(0);
   const port = (server.address() as AddressInfo).port;
   const close = async () => {
     await new Promise<void>((r) => (server as unknown as Server).close(() => r()));
     await new Promise<void>((r) => upstream.close(() => r()));
   };
-  return { port, close };
+  return { port, close, app, published, seen };
+}
+
+async function framedThroughPortal(corePort: number, signingSecret: string) {
+  const portal = createHttpServer((req, res) => {
+    res.setHeader("x-frame-options", "DENY");
+    proxyToApp(req, res, {
+      coreBase: `http://localhost:${corePort}`,
+      id: "mysite",
+      subPath: "/",
+      search: "",
+      principal: "alice@example.com",
+      signingSecret,
+    });
+  });
+  await new Promise<void>((r) => portal.listen(0, r));
+  try {
+    return await httpGet((portal.address() as AddressInfo).port, "/d/mysite/", { "sec-fetch-dest": "iframe" });
+  } finally {
+    portal.close();
+  }
 }
 
 test("/d/ path serving allows apps to use browser storage on the portal origin", async () => {
@@ -95,6 +126,33 @@ test("/d/ path serving allows apps to use browser storage on the portal origin",
     assert.equal(page.headers["content-security-policy"], undefined);
   } finally {
     await f.close();
+  }
+});
+
+test("the portal lets QM frame a /d/ app only when the app allows the QM origin, never over the app's own DENY", async () => {
+  const signingSecret = "s".repeat(64);
+  const qm = { signingSecret, publicWebUrl: "https://qm.example.com" };
+  const open = await fixture(qm);
+  const strict = await fixture(qm, undefined, { "x-frame-options": "DENY" });
+  const cspStrict = await fixture(qm, undefined, { "content-security-policy": "frame-ancestors 'none'" });
+  const unconfigured = await fixture({ signingSecret });
+  const framing = async (f: typeof open) =>
+    (await framedThroughPortal(f.port, signingSecret)).headers["x-frame-options"];
+  try {
+    await open.app.setAppEmbedAncestors(open.published.id, ["https://other.example.com"]);
+    assert.equal(await framing(open), "DENY", "allowing another site does not let QM frame it");
+    for (const f of [open, strict, cspStrict, unconfigured])
+      await f.app.setAppEmbedAncestors(f.published.id, ["https://qm.example.com", "https://other.example.com"]);
+    const pinned = await framedThroughPortal(open.port, signingSecret);
+    assert.equal(pinned.headers["x-frame-options"], "SAMEORIGIN");
+    assert.equal(pinned.headers["content-security-policy"], undefined, "other embedders never reach the QM origin");
+    const identity = open.seen.at(-1)!["x-portal-identity"];
+    assert.equal(viewerOf(identity, viewerIdentityKey(signingSecret, open.published.id)), "alice@example.com");
+    assert.equal(await framing(strict), "DENY", "the app's own stricter header wins");
+    assert.equal(await framing(cspStrict), "DENY", "the app's own frame-ancestors wins");
+    assert.equal(await framing(unconfigured), "DENY", "without an https QM origin nothing is framable");
+  } finally {
+    await Promise.all([open, strict, cspStrict, unconfigured].map((f) => f.close()));
   }
 });
 

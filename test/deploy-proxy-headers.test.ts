@@ -12,6 +12,7 @@ import { testAdminGrantStore, testDatabaseUrl, testUsers } from "./support/test-
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 import { personalScope } from "../src/types.ts";
 import { testCore } from "./support/build-app.ts";
+import { freePort } from "../scripts/dev/lib/proc.ts";
 
 function appWith(endpoint: Record<string, unknown>): App {
   return {
@@ -363,28 +364,49 @@ test("/d/ proxy resets the downstream response when an HTTP/2 body is truncated"
   }
 });
 
-test("/d/ proxy returns 504 instead of hanging when the app accepts but never responds", async () => {
-  const held: import("node:net").Socket[] = [];
-  const upstream = createHttpServer((req) => {
-    held.push(req.socket);
-  });
-  upstream.listen(0);
-  const upstreamPort = (upstream.address() as AddressInfo).port;
-
-  const server = createInsecureTestServer(appWith({ host: "127.0.0.1", port: upstreamPort }), {
-    ...testCore(),
-    deployDialTimeoutMs: 200,
-  });
-  server.listen(0);
-  const base = `http://localhost:${(server.address() as AddressInfo).port}`;
+test("/d/ proxy lets QM frame an eligible app's own responses, never core's gateway errors", async () => {
+  const respond = (req: { url?: string }, res: { writeHead(status: number): { end(): void } }) => {
+    if (req.url !== "/hang") res.writeHead(req.url === "/throttle" ? 429 : 200).end();
+  };
+  const sessions = new Set<ServerHttp2Session>();
+  const upstreams = { h1: createHttpServer(respond).listen(0), h2: createHttp2Server(respond).listen(0) };
+  upstreams.h2.on("session", (session) => sessions.add(session));
+  const refused = await freePort();
+  const app = {
+    tenantFor: async () => TEST_TENANT,
+    reachApp: async (id: string) => ({
+      status: "ok",
+      embedAncestors: ["https://qm.example.com"],
+      endpoint: {
+        host: "127.0.0.1",
+        port: id.endsWith("gone") ? refused : (upstreams[id as keyof typeof upstreams].address() as AddressInfo).port,
+        httpVersion: id.startsWith("h2") ? "2" : undefined,
+      },
+    }),
+  } as unknown as App;
+  const core = { ...testCore(), publicWebUrl: "https://qm.example.com", deployDialTimeoutMs: 200 };
+  const server = createInsecureTestServer(app, core).listen(0);
+  const framing = async (path: string, accept = "application/json") => {
+    const res = await fetch(`http://localhost:${(server.address() as AddressInfo).port}/d/${path}`, {
+      headers: { accept },
+    });
+    await res.arrayBuffer();
+    return `${res.status} ${res.headers.get("x-frame-options")}`;
+  };
   try {
-    const res = await fetch(`${base}/d/some-id/`);
-    assert.equal(res.status, 504);
-    assert.equal(((await res.json()) as { error?: string }).error, "gateway_timeout");
+    for (const h of ["h1", "h2"]) {
+      assert.equal(await framing(`${h}/`), "200 SAMEORIGIN");
+      assert.equal(await framing(`${h}/hang`), "504 null");
+      assert.equal(await framing(`${h}/hang`, "text/html"), "503 null");
+      assert.equal(await framing(`${h}-gone/`), "502 null");
+      assert.equal(await framing(`${h}-gone/`, "text/html"), "503 null");
+      assert.equal(await framing(`${h}/throttle`), "429 SAMEORIGIN");
+      assert.equal(await framing(`${h}/`), "429 null");
+    }
   } finally {
-    for (const s of held) s.destroy();
     await new Promise<void>((r) => server.close(() => r()));
-    await new Promise<void>((r) => upstream.close(() => r()));
+    for (const session of sessions) session.destroy();
+    await Promise.all(Object.values(upstreams).map((s) => new Promise<void>((r) => s.close(() => r()))));
   }
 });
 
