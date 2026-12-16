@@ -63,6 +63,7 @@ import { searchRoutes } from "./search.ts";
 import { userModelAuthRoutes } from "./user-model-auth.ts";
 import { swarmRoutes } from "./swarms.ts";
 import { personaRoutes } from "./personas.ts";
+import { personaConversationRoutes } from "./persona-conversations.ts";
 
 export const rawRoutes: ReadonlyArray<Route<BaseCtx>> = [
   {
@@ -129,6 +130,7 @@ export const apiRoutes: ReadonlyArray<Route<ApiCtx>> = [
   ...sandboxModelRoutes,
   ...swarmRoutes,
   ...personaRoutes,
+  ...personaConversationRoutes,
   ...searchRoutes,
   ...deploymentLayerRoutes,
   ...deploymentLiveSmokeRoutes,

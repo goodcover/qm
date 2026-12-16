@@ -222,7 +222,7 @@ async function forkSession(ctx: ApiCtx): Promise<void> {
   return sendJson(res, 200, out);
 }
 
-function agentConversation(session: Session) {
+export function agentConversation(session: Session) {
   return {
     id: session.id,
     title: session.title,
@@ -239,7 +239,7 @@ function agentConversation(session: Session) {
   };
 }
 
-function transcriptWindow(
+export function transcriptWindow(
   url: URL,
   defaultTailTurns?: number,
 ): { tailTurns?: number; sinceSeq?: number; beforeSeq?: number } | null {
@@ -295,7 +295,7 @@ async function getSession(ctx: ApiCtx): Promise<void> {
   return sendJson(res, 200, { ...found, session: await webSession(ctx, viewer, found.session) });
 }
 
-const AGENT_TRANSCRIPT_KINDS: ReadonlySet<ItemKind> = new Set<ItemKind>([
+export const AGENT_TRANSCRIPT_KINDS: ReadonlySet<ItemKind> = new Set<ItemKind>([
   "UserMessage",
   "SteeringMessage",
   "AgentMessage",
@@ -607,7 +607,7 @@ function isSessionPageStatus(value: string): value is SessionPageStatus {
   return value === "active" || value === "archived" || value === "waiting";
 }
 
-function parseSessionCursor(raw: string | null): { activity: number; id: string } | undefined | null {
+export function parseSessionCursor(raw: string | null): { activity: number; id: string } | undefined | null {
   if (raw === null || raw === "") return undefined;
   const dot = raw.indexOf(".");
   const activity = Number(raw.slice(0, dot));

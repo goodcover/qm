@@ -2,7 +2,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMemoryDurableByteStore } from "../src/files/durable-byte-store.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
-import { cronRef, deployRef, encodeRef, parseRef, serviceCredRef, skillRef } from "../src/acl/resource-ref.ts";
+import {
+  cronRef,
+  deployRef,
+  encodeRef,
+  parseRef,
+  personaChatsRef,
+  serviceCredRef,
+  skillRef,
+} from "../src/acl/resource-ref.ts";
 import { entitledScopes as entitledScopesFor } from "../src/resolution/context-filter.ts";
 import { scopeId, type Principal } from "../src/types.ts";
 import { createPostgresFileArtifactStore } from "../src/files/postgres-file-artifact-store.ts";
@@ -217,7 +225,7 @@ test("file handles exclude non-file grants — a skill/cron/deploy grant never b
     permission: "read",
     grantedBy: "admin",
   });
-  for (const r of [skillRef("s1"), cronRef("c1"), deployRef("d1"), serviceCredRef("x")]) {
+  for (const r of [skillRef("s1"), cronRef("c1"), deployRef("d1"), serviceCredRef("x"), personaChatsRef("bot")]) {
     await acl.grant(tenant, {
       ownerScopeId: ORG,
       ref: encodeRef(r),

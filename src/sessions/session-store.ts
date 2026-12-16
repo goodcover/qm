@@ -207,6 +207,7 @@ export interface ParticipantPageQuery {
   surface?: string;
   scopeId?: ScopeId;
   titleQuery?: string;
+  personaId?: string;
   sessionIds?: readonly string[];
 }
 

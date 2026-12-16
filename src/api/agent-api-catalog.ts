@@ -134,6 +134,24 @@ const FAMILIES: AgentApiFamily[] = [
           "{chatBot:recipientBotId} adds a read grant (caller must be able to chat with both bots). {access:[{scopeId,role:'owner'|'write'|'read',pinned?}]} replaces who holds which role (owner; at least one owner stays). channel: and group: holders get read only. pinned:true on a channel: or group: entry pins the persona there, so every conversation there wears it and posts under its name and icon, and one whose members are all from the organization saves memory to its notebook, which every conversation using it reads; each pins one persona at most (owner, on a turn you sent)",
       },
       {
+        method: "PUT",
+        path: "/v1/personas/:id/conversation-access",
+        summary:
+          "{enabled:boolean} explicitly shares or revokes YOUR existing and future web chats currently assigned to this bot into this exact private/internal room. Requires your own authority while wearing the bot; no other person's chats. A room grant follows its membership; revoke stops future reads, not copies already made.",
+      },
+      {
+        method: "GET",
+        path: "/v1/personas/:id/conversations",
+        summary:
+          "Explicitly granted bot-chat feed, not ordinary chat access. Requires the same person, signed bot and recipient room. Page both status=active and status=archived with limit and before; {conversations,next}. Unrelated bots/chats and automation are excluded; an absent or revoked grant is 403, never an empty success.",
+      },
+      {
+        method: "GET",
+        path: "/v1/personas/:id/conversations/:sessionId",
+        summary:
+          "Read one eligible feed conversation with tailTurns=20 and beforeSeq paging; participant visibility still applies and grants are checked on every page. Projection matches /v1/conversations/:id. No continuation, rename, delete or other write authority.",
+      },
+      {
         method: "POST",
         path: "/v1/personas/:id/credentials",
         summary:

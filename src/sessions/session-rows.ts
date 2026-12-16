@@ -30,6 +30,16 @@ export function isSharedRoomSession(session: Pick<Session, "threadRef" | "surfac
   );
 }
 
+export function isPersonaConversation(session: Session, personaId: string): boolean {
+  return (
+    session.personaId === personaId &&
+    session.surface === "web" &&
+    !session.parentSessionId &&
+    !session.ephemeral &&
+    session.origin === "conversation"
+  );
+}
+
 export function sessionVisibleTo(viewer: { botActor?: boolean }, session: Pick<Session, "botWork">): boolean {
   return viewer.botActor !== true || session.botWork === true;
 }
