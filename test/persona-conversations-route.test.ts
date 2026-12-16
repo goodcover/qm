@@ -47,6 +47,7 @@ test("persona chat feeds require a live, explicit, actor-owned grant to the exac
       complete ? ["C-FEED", "C-OTHER"] : ["C-OTHER"],
     );
   await syncRoom();
+  const source = await built.sessions.getOrCreateByThread("web:source", "dm", personal, undefined, "web");
   const seed = async (name: string, owner = ALICE, personaId = bot.id, facts = {}) => {
     const thread = `web:${owner}:${name}`;
     const ownerScope = scopeId("personal", owner);
@@ -54,6 +55,11 @@ test("persona chat feeds require a live, explicit, actor-owned grant to the exac
     await built.sessions.append({ sessionId: s.id }, { kind: "UserMessage", text: `hidden-${name}` });
     await built.sessions.addParticipant(s.id, owner);
     await built.sessions.setPersona(s.id, personaId);
+    await built.sessions.updateForkProvenance(s.id, {
+      forkedFrom: { sessionId: source.id },
+      forkBoundarySeq: 0,
+      sideChat: { entrySeq: 0, quote: "source", occurrence: 0, expanded: false },
+    });
     for (let i = 0; i < 3; i++) {
       await built.sessions.append({ sessionId: s.id }, { kind: "UserMessage", text: `${name}-${i}`, author: owner });
       await built.sessions.append({ sessionId: s.id }, { kind: "AgentMessage", text: `reply-${i}` });
@@ -149,12 +155,8 @@ test("persona chat feeds require a live, explicit, actor-owned grant to the exac
     [archived],
   );
   const own = await token({ scopeId: personal, audienceScopeId: personal, destination: undefined });
-  const ordinaryPage = await call("/v1/conversations", own);
-  const ordinaryRows = (await ordinaryPage.json()) as Page;
-  assert.deepEqual(
-    first.conversations[0],
-    ordinaryRows.conversations.find((s) => s.id === first.conversations[0]!.id),
-  );
+  const ordinaryRows = await built.app.listSessionPage(ALICE, { limit: 50, status: "active" });
+  assert.deepEqual(ordinaryRows.sessions, []);
   for (const suffix of ["?tailTurns=1", "?tailTurns=20&beforeSeq=5"]) {
     const feed = await call(`${path}/${existing}${suffix}`, cap);
     const ordinary = await call(`/v1/conversations/${existing}${suffix}`, own);

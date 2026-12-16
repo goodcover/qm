@@ -154,7 +154,6 @@ export function createSessionParticipants(
       samePerson("p.principal_id", "$1"),
       preferredParticipant("p", "$1"),
       OWN_CHAT("s"),
-      LISTED_SIDE_CHAT,
       HAS_CONTENT,
     ];
     const param = (value: unknown): string => {
@@ -169,7 +168,8 @@ export function createSessionParticipants(
       );
     if (query.surface !== undefined) where.push(`s.surface = ${param(query.surface)}`);
     if (query.scopeId !== undefined) where.push(`s.scope_id = ${param(query.scopeId)}`);
-    if (query.personaId !== undefined) where.push(`s.persona_id = ${param(query.personaId)}`);
+    if (query.personaId === undefined) where.push(LISTED_SIDE_CHAT);
+    else where.push(`s.persona_id = ${param(query.personaId)}`);
     if (query.meeting === true)
       where.push(`EXISTS (SELECT 1 FROM meetings m WHERE m.tenant_id = ${TENANT} AND m.session_id = p.session_id)`);
     if (query.sessionIds !== undefined) where.push(`p.session_id = ANY(${param([...query.sessionIds])}::text[])`);
