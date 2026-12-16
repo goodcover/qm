@@ -3,13 +3,12 @@ import { scopeAuthorizationClaims } from "../../auth/capability-token.ts";
 import { carriesPersonAuthority } from "../artifact-share.ts";
 import { selfReadAudience } from "../../auth/self-read-audience.ts";
 import { samePerson } from "../../directory/person.ts";
-import { compactItem } from "../../sessions/items.ts";
 import { isPersonaConversation } from "../../sessions/session-rows.ts";
 import { isSystemActor, personalScope } from "../../types.ts";
 import { sendJson } from "../http.ts";
 import { audit, isObj } from "./shared.ts";
 import { tenantOf, type ApiCtx, type Route } from "./route.ts";
-import { agentConversation, AGENT_TRANSCRIPT_KINDS, parseSessionCursor, transcriptWindow } from "./surface.ts";
+import { agentConversation, agentConversationTranscript, parseSessionCursor, transcriptWindow } from "./surface.ts";
 
 async function feedContext(ctx: ApiCtx, requirePersona = true) {
   const cap = ctx.capability;
@@ -137,16 +136,12 @@ async function getPersonaConversation(ctx: ApiCtx) {
   const window = transcriptWindow(ctx.url, 20);
   if (!window) return sendJson(ctx.res, 400, { error: "invalid_transcript_window" });
   const sessionId = ctx.params.sessionId!;
-  const row = await ctx.app.sessionRow(feed.actorId, { id: sessionId });
+  const row = await ctx.deps.sessions.getForParticipant(sessionId, feed.actorId);
   if (!row || !isPersonaConversation(row, feed.personaId)) return sendJson(ctx.res, 404, { error: "not_found" });
   const found = await ctx.app.getSessionForViewer(sessionId, { actorId: feed.actorId }, window);
   if (!found || !isPersonaConversation(found.session, feed.personaId))
     return sendJson(ctx.res, 404, { error: "not_found" });
-  return sendJson(ctx.res, 200, {
-    session: agentConversation(found.session),
-    items: found.items.filter((item) => AGENT_TRANSCRIPT_KINDS.has(item.kind)).map(compactItem),
-    ...(found.earlierItems ? { earlierItems: found.earlierItems } : {}),
-  });
+  return sendJson(ctx.res, 200, agentConversationTranscript(found));
 }
 
 export const personaConversationRoutes: ReadonlyArray<Route<ApiCtx>> = [

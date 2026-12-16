@@ -27,7 +27,7 @@ import type { Grant, ScopeId, Session } from "../../types.ts";
 import { parseScopeId, scopeId as makeScopeId } from "../../types.ts";
 import type { Skill, SkillResolution } from "../../skills/skill-store.ts";
 import type { ItemKind } from "../../sessions/items-schema.ts";
-import { compactItem } from "../../sessions/items.ts";
+import { compactItem, type Item } from "../../sessions/items.ts";
 import {
   defaultModel,
   modelSupported,
@@ -295,7 +295,7 @@ async function getSession(ctx: ApiCtx): Promise<void> {
   return sendJson(res, 200, { ...found, session: await webSession(ctx, viewer, found.session) });
 }
 
-export const AGENT_TRANSCRIPT_KINDS: ReadonlySet<ItemKind> = new Set<ItemKind>([
+const AGENT_TRANSCRIPT_KINDS: ReadonlySet<ItemKind> = new Set<ItemKind>([
   "UserMessage",
   "SteeringMessage",
   "AgentMessage",
@@ -305,6 +305,18 @@ export const AGENT_TRANSCRIPT_KINDS: ReadonlySet<ItemKind> = new Set<ItemKind>([
   "Elicitation",
   "ElicitationResponse",
 ]);
+
+export function agentConversationTranscript(found: {
+  session: Session;
+  items: readonly Item[];
+  earlierItems?: number;
+}) {
+  return {
+    session: agentConversation(found.session),
+    items: found.items.filter((item) => AGENT_TRANSCRIPT_KINDS.has(item.kind)).map(compactItem),
+    ...(found.earlierItems ? { earlierItems: found.earlierItems } : {}),
+  };
+}
 
 async function getAgentConversation(ctx: ApiCtx): Promise<void> {
   const { res, app, url, capability } = ctx;
@@ -328,11 +340,7 @@ async function getAgentConversation(ctx: ApiCtx): Promise<void> {
   if (!found) {
     return sendJson(res, 404, { error: "not_found", message: "not a conversation you can see" });
   }
-  return sendJson(res, 200, {
-    session: agentConversation(found.session),
-    items: found.items.filter((item) => AGENT_TRANSCRIPT_KINDS.has(item.kind)).map(compactItem),
-    ...(found.earlierItems ? { earlierItems: found.earlierItems } : {}),
-  });
+  return sendJson(res, 200, agentConversationTranscript(found));
 }
 
 async function getSessionItem(ctx: ApiCtx): Promise<void> {
