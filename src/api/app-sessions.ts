@@ -9,7 +9,7 @@ import { appShareScope } from "../deploy/email-access.ts";
 import { DeployAccessError } from "../deploy/deploy-service.ts";
 import { isSubagentThreadRef, workingSessionThreadRefs } from "../sessions/session-syscalls.ts";
 import { isSharedChatScope } from "../sessions/shared-chat.ts";
-import { sessionVisibleTo } from "../sessions/session-rows.ts";
+import { isPersonaConversation, sessionVisibleTo } from "../sessions/session-rows.ts";
 import type { ParticipantPageQuery, SessionSearchRoom, ToolStep } from "../sessions/session-store.ts";
 import type { Grant, ScopeId, Session } from "../types.ts";
 import type { ByteRange } from "../files/durable-byte-store.ts";
@@ -113,6 +113,7 @@ export function createSessionMethods(
   | "fileOpenerForViewer"
   | "listSessions"
   | "listSessionPage"
+  | "listPersonaConversations"
   | "sessionChildren"
   | "sideChats"
   | "expandSideChat"
@@ -1004,6 +1005,20 @@ export function createSessionMethods(
 
     async listSessions(viewer) {
       return decorateSessions(viewer.actorId, await sessionsForViewer(viewer));
+    },
+
+    async listPersonaConversations(principalId, personaId, query) {
+      const page = await deps.sessions.listParticipantPage(principalId, { ...query, personaId, surface: "web" });
+      const memberships = await managedGroupMemberships(
+        page.sessions.map((session) => session.scopeId),
+        principalId,
+      );
+      return {
+        ...page,
+        sessions: page.sessions.filter(
+          (session) => isPersonaConversation(session, personaId) && memberships.get(session.scopeId) !== false,
+        ),
+      };
     },
 
     async listSessionPage(principalId, query) {

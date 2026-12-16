@@ -38,7 +38,13 @@ import {
 import type { ByteRange } from "../files/durable-byte-store.ts";
 import type { IdentityService } from "../identity/identity-service.ts";
 import type { UserStore } from "../identity/user-store.ts";
-import type { SessionSearchRoom, SessionStore, TranscriptItem } from "../sessions/session-store.ts";
+import type {
+  ParticipantPage,
+  ParticipantPageQuery,
+  SessionSearchRoom,
+  SessionStore,
+  TranscriptItem,
+} from "../sessions/session-store.ts";
 import type { Item } from "../sessions/items.ts";
 import { type Sandbox } from "../sandbox/sandbox.ts";
 import type { ProcessRegistry } from "../processes/process-registry.ts";
@@ -434,6 +440,11 @@ export interface App {
   listConversationPins(threadRef: string, reader: string): Promise<SessionPinView[] | null>;
   unpinConversationItem(threadRef: string, pinId: string): Promise<boolean | null>;
   listSessions(viewer: SessionViewer): Promise<Session[]>;
+  listPersonaConversations(
+    principalId: string,
+    personaId: string,
+    query: Pick<ParticipantPageQuery, "limit" | "before" | "archived">,
+  ): Promise<ParticipantPage>;
   listSessionPage(principalId: string, query: SessionPageQuery): Promise<SessionPageResult>;
   sideChats(principalId: string, sessionId: string): Promise<Session[] | null>;
   expandSideChat(principalId: string, sessionId: string): Promise<Session | null>;

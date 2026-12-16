@@ -503,11 +503,16 @@ test("an admin owner's cron fire carries the owner's authority, including org-no
   assert.equal((await app.turn(fire({ botActor: true }))).status, "ok");
   let claims = await verifyCapabilityToken(captured.opts!.env!.AGENT_API_TOKEN!, TEST_CAPABILITY_SECRET);
   assert.equal(claims!.personAuthority, undefined, "a bot actor's automation turn carries no authority");
+  assert.equal(claims!.personaId, undefined);
 
+  const persona = await app.personas!.create("admin-alice", { name: "Records" });
+  assert.ok(persona.status === "ok");
   captured.opts = undefined;
-  assert.equal((await app.turn(fire())).status, "ok");
+  assert.equal((await app.turn(fire({ personaId: persona.value.id }))).status, "ok");
   claims = await verifyCapabilityToken(captured.opts!.env!.AGENT_API_TOKEN!, TEST_CAPABILITY_SECRET);
   assert.equal(claims!.personAuthority, true, "an owner's fire attests the owner's authority");
+  assert.equal(claims!.personaId, persona.value.id, "a cron attests its resolved runtime persona");
+  assert.equal(claims!.destination?.persona, undefined, "cron delivery need not carry a display persona");
   assert.equal(claims!.memory?.orgWrite, scopeId("org", "default-org"), "an admin's fire may write the org notebook");
 
   const prompt = await app.turn(

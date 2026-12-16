@@ -27,7 +27,7 @@ import type { Grant, ScopeId, Session } from "../../types.ts";
 import { parseScopeId, scopeId as makeScopeId } from "../../types.ts";
 import type { Skill, SkillResolution } from "../../skills/skill-store.ts";
 import type { ItemKind } from "../../sessions/items-schema.ts";
-import { compactItem } from "../../sessions/items.ts";
+import { compactItem, type Item } from "../../sessions/items.ts";
 import {
   defaultModel,
   modelSupported,
@@ -222,7 +222,7 @@ async function forkSession(ctx: ApiCtx): Promise<void> {
   return sendJson(res, 200, out);
 }
 
-function agentConversation(session: Session) {
+export function agentConversation(session: Session) {
   return {
     id: session.id,
     title: session.title,
@@ -239,7 +239,7 @@ function agentConversation(session: Session) {
   };
 }
 
-function transcriptWindow(
+export function transcriptWindow(
   url: URL,
   defaultTailTurns?: number,
 ): { tailTurns?: number; sinceSeq?: number; beforeSeq?: number } | null {
@@ -306,6 +306,18 @@ const AGENT_TRANSCRIPT_KINDS: ReadonlySet<ItemKind> = new Set<ItemKind>([
   "ElicitationResponse",
 ]);
 
+export function agentConversationTranscript(found: {
+  session: Session;
+  items: readonly Item[];
+  earlierItems?: number;
+}) {
+  return {
+    session: agentConversation(found.session),
+    items: found.items.filter((item) => AGENT_TRANSCRIPT_KINDS.has(item.kind)).map(compactItem),
+    ...(found.earlierItems ? { earlierItems: found.earlierItems } : {}),
+  };
+}
+
 async function getAgentConversation(ctx: ApiCtx): Promise<void> {
   const { res, app, url, capability } = ctx;
   if (!capability) {
@@ -328,11 +340,7 @@ async function getAgentConversation(ctx: ApiCtx): Promise<void> {
   if (!found) {
     return sendJson(res, 404, { error: "not_found", message: "not a conversation you can see" });
   }
-  return sendJson(res, 200, {
-    session: agentConversation(found.session),
-    items: found.items.filter((item) => AGENT_TRANSCRIPT_KINDS.has(item.kind)).map(compactItem),
-    ...(found.earlierItems ? { earlierItems: found.earlierItems } : {}),
-  });
+  return sendJson(res, 200, agentConversationTranscript(found));
 }
 
 async function getSessionItem(ctx: ApiCtx): Promise<void> {
@@ -607,7 +615,7 @@ function isSessionPageStatus(value: string): value is SessionPageStatus {
   return value === "active" || value === "archived" || value === "waiting";
 }
 
-function parseSessionCursor(raw: string | null): { activity: number; id: string } | undefined | null {
+export function parseSessionCursor(raw: string | null): { activity: number; id: string } | undefined | null {
   if (raw === null || raw === "") return undefined;
   const dot = raw.indexOf(".");
   const activity = Number(raw.slice(0, dot));

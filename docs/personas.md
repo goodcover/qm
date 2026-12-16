@@ -70,6 +70,64 @@ departure leaves with no active owner, and the admin it goes to; other deactivat
 already left without one, are picked up within five minutes. The departed owner's row stays, so
 reactivating them restores their role.
 
+## Delegated conversation feeds
+
+Conversation history is not shared by a persona role, pin, or ownership. Ordinary
+conversation list, read, search and write permissions remain unchanged.
+
+A person can explicitly opt their own existing and future **web conversations currently
+assigned to a bot** into a feed for one private or all-internal recipient room:
+
+- `PUT /v1/personas/:id/conversation-access` with `{"enabled":true}` enables it;
+  `{"enabled":false}` revokes it. The server derives the owner and recipient from
+  the authenticated actor and signed output audience; arbitrary owner/grantee fields
+  are refused. Enabling requires the signed active bot and a live role on it.
+- `GET /v1/personas/:id/conversations?status=active&limit=50` returns
+  `{conversations:[...],next:<cursor-or-null>}`. Follow `before=next` to exhaustion,
+  then do the same with `status=archived`. Pinned chats are included without a separate
+  cap. The projection matches ordinary conversation metadata.
+- `GET /v1/personas/:id/conversations/:sessionId?tailTurns=100` returns
+  `{session,items,earlierItems?}` with the same compact transcript projection as the
+  ordinary conversation endpoint. Follow `beforeSeq` to cover older history. Every
+  page rechecks the grant, active actor, signed bot, recipient audience, bot role and
+  existing participant visibility. Missing authorization is an error, not zero facts.
+
+Control-plane capabilities gain an optional `personaId` string, issued from the bot
+actually resolved for the turn. All existing claims remain unchanged. For example,
+an invented `{sessionId:"run-session",destination:{type:"web",target:"report-thread"}}`
+becomes the same object plus `personaId:"bot-id"`. A cached report destination need
+not contain the running bot's display identity. The feed requires this signed runtime
+identity, not a destination avatar; older tokens need a fresh turn before using it.
+
+No database schema, indexes, environment variables or deployment settings change.
+Previously no feed grant existed. Enabling adds this tuple to the existing tenant-keyed
+`acl_grants` table (illustrative identifiers):
+
+```json
+{
+  "owner_scope_id": "personal:alice",
+  "path": "persona-chats:records-bot",
+  "grantee_scope_id": "group:recipient-room",
+  "permission": "read",
+  "granted_by": "alice"
+}
+```
+
+The new resource prefix is `persona-chats:`; it never becomes a Files handle. The
+feed is limited to the grantor's currently readable top-level web chats assigned to
+that bot. Other people's private chats, other bots, ephemeral sessions, subagents
+and automated work are excluded. New web bot chats persist their assignment before
+sending and therefore become eligible without individual grants or a static allowlist.
+Selecting a bot for an existing chat shares that conversation's prior history too;
+selecting another bot removes it from the feed. A channel pin alone is not a web-chat
+assignment and does not add channel history to this feed.
+
+The recipient is the named room, including its future internal members, not every
+room using that bot. Public/external or incomplete audiences fail closed, and the
+grantor must remain an active member of the recipient and of each source. Revocation
+stops subsequent reads; it does not erase prior tool results or database copies.
+No per-chat checkpoint needs migration: IDs and sequence numbers stay the same.
+
 ## What a persona holds
 
 A persona can hold every kind of resource except a credential. Each one is owned by the
