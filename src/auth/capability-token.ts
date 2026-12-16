@@ -148,6 +148,7 @@ export interface CapabilityClaims {
   ephemeral?: true;
   runId?: string;
   sessionId?: string;
+  personaId?: string;
   origin?: SessionOrigin;
   runAttempt?: number;
   runLeaseToken?: string;
@@ -257,6 +258,7 @@ export async function verifyCapabilityToken(
   if (claims.drop !== undefined && typeof claims.drop !== "string") return null;
   if (claims.runId !== undefined && typeof claims.runId !== "string") return null;
   if (claims.sessionId !== undefined && (typeof claims.sessionId !== "string" || !claims.sessionId)) return null;
+  if (claims.personaId !== undefined && (typeof claims.personaId !== "string" || !claims.personaId)) return null;
   if (claims.runAttempt !== undefined && (!Number.isSafeInteger(claims.runAttempt) || claims.runAttempt < 1))
     return null;
   if (claims.runLeaseToken !== undefined && (typeof claims.runLeaseToken !== "string" || !claims.runLeaseToken))

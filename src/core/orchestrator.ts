@@ -1582,6 +1582,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         actor,
         conversation,
         session,
+        personaId: persona?.persona.id,
         scopeId,
         audienceScopeId,
         resolution,

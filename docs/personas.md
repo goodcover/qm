@@ -92,6 +92,13 @@ assigned to a bot** into a feed for one private or all-internal recipient room:
   page rechecks the grant, active actor, signed bot, recipient audience, bot role and
   existing participant visibility. Missing authorization is an error, not zero facts.
 
+Control-plane capabilities gain an optional `personaId` string, issued from the bot
+actually resolved for the turn. All existing claims remain unchanged. For example,
+an invented `{sessionId:"run-session",destination:{type:"web",target:"report-thread"}}`
+becomes the same object plus `personaId:"bot-id"`. A cached report destination need
+not contain the running bot's display identity. The feed requires this signed runtime
+identity, not a destination avatar; older tokens need a fresh turn before using it.
+
 No database schema, indexes, environment variables or deployment settings change.
 Previously no feed grant existed. Enabling adds this tuple to the existing tenant-keyed
 `acl_grants` table (illustrative identifiers):

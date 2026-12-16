@@ -88,6 +88,7 @@ test("persona chat feeds require a live, explicit, actor-owned grant to the exac
         audienceScopeId: room,
         internalAudience: true,
         personAuthority: true,
+        personaId: bot.id,
         members: [ALICE, "U2"].map((id) => ({ id, type: "internal" })),
         destination,
         aud: CONTROL_PLANE_AUD,
@@ -170,8 +171,8 @@ test("persona chat feeds require a live, explicit, actor-owned grant to the exac
     { personAuthority: false },
     { botActor: true },
     { actorId: scopeActor(room), botActor: true },
-    { destination: { ...destination, persona: { id: otherBot.id, name: otherBot.name } } },
-    { destination: { ...destination, persona: undefined } },
+    { personaId: otherBot.id },
+    { personaId: undefined },
     { audienceScopeId: otherRoom },
     { destination: { ...destination, audienceScopeId: otherRoom } },
     {
@@ -194,6 +195,8 @@ test("persona chat feeds require a live, explicit, actor-owned grant to the exac
       assert.equal((await call(target, bad)).status, 403, JSON.stringify(extra));
     if (extra.actorId !== "U2" && extra.scopeId !== otherRoom) assert.equal((await enable(bad)).status, 403);
   }
+  const cronCap = await token({ destination: { ...destination, persona: undefined }, origin: "cron", surface: "cron" });
+  for (const target of [path, `${path}/${existing}`]) assert.equal((await call(target, cronCap)).status, 200);
   assert.equal((await call(`/v1/personas/${otherBot.id}/conversations`, cap)).status, 403);
   await syncRoom(true, [ALICE, "U2"], false);
   assert.equal((await call(path, cap)).status, 403);

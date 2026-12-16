@@ -45,7 +45,7 @@ async function feedContext(ctx: ApiCtx, requirePersona = true) {
   const personaId = ctx.params.id!;
   if (
     requirePersona &&
-    (cap.destination?.persona?.id !== personaId || !(await ctx.app.personas?.role(cap.actorId, personaId, cap.scopeId)))
+    (cap.personaId !== personaId || !(await ctx.app.personas?.role(cap.actorId, personaId, cap.scopeId)))
   ) {
     sendJson(ctx.res, 403, { error: "active_persona_required" });
     return null;

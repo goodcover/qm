@@ -42,6 +42,7 @@ export interface CapabilityTurn {
   actor: OrchestratorInput["actor"];
   conversation: OrchestratorInput["conversation"];
   session: Session;
+  personaId?: string;
   scopeId: ScopeId;
   audienceScopeId: ScopeId | undefined;
   resolution: Awaited<ReturnType<OrchestratorDeps["resolution"]["resolve"]>>;
@@ -199,6 +200,7 @@ async function mintControlPlaneTokens(
       exp: sandboxTokenExpiry,
       ...(turnTimezone ? { timezone: turnTimezone } : {}),
       ...(destination ? { destination } : {}),
+      ...(turn.personaId ? { personaId: turn.personaId } : {}),
       ...(delivery.candidates.length > 0 ? { destinations: delivery.candidates } : {}),
       ...(delivery.defaultKey ? { defaultDestinationKey: delivery.defaultKey } : {}),
       ...(!external && conversation.kind !== "dm"

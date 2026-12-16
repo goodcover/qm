@@ -66,11 +66,18 @@ test("compressed capability envelopes reject malformed and oversized claims", as
     assert.equal(await verifyCapabilityToken(await mintSignedPayload(value, SECRET), SECRET), null);
   }
   await assert.rejects(mintCapabilityToken(claims({ threadRef: "x".repeat(1024 * 1024) }), SECRET), /size limit/);
-  for (const invalid of [{ timezone: "not-a-zone" }, { personAuthority: "yes" }, { runAttempt: 0 }]) {
+  for (const invalid of [
+    { timezone: "not-a-zone" },
+    { personAuthority: "yes" },
+    { runAttempt: 0 },
+    { personaId: "" },
+    { personaId: 42 },
+  ]) {
+    const invalidClaims = { orgId: "default-org", ...tenantClaim(), ...claims(invalid as Partial<CapabilityClaims>) };
     const token = await mintSignedPayload(
       {
         encoding: "deflate-raw",
-        claims: deflateRawSync(JSON.stringify(claims(invalid as Partial<CapabilityClaims>))).toString("base64url"),
+        claims: deflateRawSync(JSON.stringify(invalidClaims)).toString("base64url"),
       },
       SECRET,
     );
@@ -79,7 +86,7 @@ test("compressed capability envelopes reject malformed and oversized claims", as
 });
 
 test("mint → verify round-trips the claims", async () => {
-  const c = claims();
+  const c = claims({ personaId: "runtime-persona" });
   const got = await verifyCapabilityToken(await mintCapabilityToken(c, SECRET), SECRET);
   assert.deepEqual(got, { orgId: "default-org", ...c, ...tenantClaim() });
 });
