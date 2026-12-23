@@ -232,67 +232,68 @@ function cleanedUp(spawned: readonly Options[]): boolean {
   return spawned.every((options) => !running(options) && !existsSync(String(options.env?.CLAUDE_CONFIG_DIR)));
 }
 
-test("the bundled Claude Code binary serves QM tool turns with only QM's tools and a faithful history", async (t) => {
-  const api = await mockMessagesApi(t);
-  const spawned = await pointClaudeCodeAt(t, api.url);
-  const executed: string[] = [];
-  const description = `${"D".repeat(6000)} end of description`;
-  const tools = [lookupTool(executed), { ...lookupTool([]), name: "long_doc", description }];
-  const first = await claudeCodeSession({ anthropic: TOKEN }, tools, [], { modelId: PRODUCTION_MODEL });
-  await first.session.prompt("Compare alpha");
-  await first.close();
-  const live = api.captured.filter(isTurn);
-  assert.equal(lastAssistant(first.session).stopReason, "stop", JSON.stringify(lastAssistant(first.session)));
-  assert.deepEqual(executed, ["alpha"]);
-  assert.deepEqual(lastAssistant(first.session).content, [{ type: "text", text: "done after record alpha" }]);
-  assert.equal(live.length, 2, "one tool step and one closing step");
-  assert.equal(api.captured.length, live.length, "Claude Code made no request of its own");
-  for (const call of live) {
-    assert.equal(call.headers.authorization, `Bearer ${TOKEN}`);
-    assert.equal(call.headers["x-api-key"], undefined);
-    assert.ok(String(call.headers["user-agent"]).includes("sdk-ts"));
-    assert.ok(String(call.headers["user-agent"]).includes("client-app/qm/claude-code-provider"));
-    assert.equal(call.body.model, PRODUCTION_MODEL);
-    assert.equal(call.body.max_tokens, resolveModel(PRODUCTION_MODEL)!.maxTokens, "Pi's output ceiling");
-    assert.deepEqual(call.body.thinking?.block_binding, { prefix_mismatch_behavior: "drop_block" });
-    assert.ok(String(call.headers["anthropic-beta"]).includes("thinking-binding-controls-2026-08-01"));
-    const visible = call.body.tools?.filter((tool) => !(tool as { defer_loading?: boolean }).defer_loading);
-    const offered = new Map(visible?.map((tool) => [tool.name, tool.description]));
-    assert.deepEqual(
-      [...offered.keys()].sort(),
-      ["mcp__qm__long_doc", "mcp__qm__lookup"],
-      "the model sees no Claude Code built-in tool",
-    );
-    assert.equal(offered.get("mcp__qm__long_doc"), description, "a long tool description arrives whole");
-    assert.ok(!environmentReminder(call).includes("<total_tokens>"), "no per-step token countdown");
-  }
-  assert.ok(cleanedUp(spawned), "every Claude Code process exited and its directory is gone");
+for (const modelId of ["claude-opus-5-6", PRODUCTION_MODEL])
+  test(`the bundled Claude Code binary serves ${modelId} tool turns with only QM's tools and a faithful history`, async (t) => {
+    const api = await mockMessagesApi(t);
+    const spawned = await pointClaudeCodeAt(t, api.url);
+    const executed: string[] = [];
+    const description = `${"D".repeat(6000)} end of description`;
+    const tools = [lookupTool(executed), { ...lookupTool([]), name: "long_doc", description }];
+    const first = await claudeCodeSession({ anthropic: TOKEN }, tools, [], { modelId });
+    await first.session.prompt("Compare alpha");
+    await first.close();
+    const live = api.captured.filter(isTurn);
+    assert.equal(lastAssistant(first.session).stopReason, "stop", JSON.stringify(lastAssistant(first.session)));
+    assert.deepEqual(executed, ["alpha"]);
+    assert.deepEqual(lastAssistant(first.session).content, [{ type: "text", text: "done after record alpha" }]);
+    assert.equal(live.length, 2, "one tool step and one closing step");
+    assert.equal(api.captured.length, live.length, "Claude Code made no request of its own");
+    for (const call of live) {
+      assert.equal(call.headers.authorization, `Bearer ${TOKEN}`);
+      assert.equal(call.headers["x-api-key"], undefined);
+      assert.ok(String(call.headers["user-agent"]).includes("sdk-ts"));
+      assert.ok(String(call.headers["user-agent"]).includes("client-app/qm/claude-code-provider"));
+      assert.equal(call.body.model, modelId);
+      assert.equal(call.body.max_tokens, resolveModel(modelId)!.maxTokens, "Pi's output ceiling");
+      assert.deepEqual(call.body.thinking?.block_binding, { prefix_mismatch_behavior: "drop_block" });
+      assert.ok(String(call.headers["anthropic-beta"]).includes("thinking-binding-controls-2026-08-01"));
+      const visible = call.body.tools?.filter((tool) => !(tool as { defer_loading?: boolean }).defer_loading);
+      const offered = new Map(visible?.map((tool) => [tool.name, tool.description]));
+      assert.deepEqual(
+        [...offered.keys()].sort(),
+        ["mcp__qm__long_doc", "mcp__qm__lookup"],
+        "the model sees no Claude Code built-in tool",
+      );
+      assert.equal(offered.get("mcp__qm__long_doc"), description, "a long tool description arrives whole");
+      assert.ok(!environmentReminder(call).includes("<total_tokens>"), "no per-step token countdown");
+    }
+    assert.ok(cleanedUp(spawned), "every Claude Code process exited and its directory is gone");
 
-  api.captured.length = 0;
-  const second = await claudeCodeSession({ anthropic: TOKEN }, tools, [...first.session.messages] as Message[], {
-    modelId: PRODUCTION_MODEL,
+    api.captured.length = 0;
+    const second = await claudeCodeSession({ anthropic: TOKEN }, tools, [...first.session.messages] as Message[], {
+      modelId,
+    });
+    await second.session.prompt("And again?");
+    await second.close();
+    const resumed = api.captured.find(isTurn)!;
+    const before = withoutCacheMarks(live[1]!);
+    const after = withoutCacheMarks(resumed);
+    assert.deepEqual(
+      after.slice(0, before.length),
+      before,
+      "the next turn's request starts with the previous request byte for byte, so its prompt cache is read",
+    );
+    assert.deepEqual(
+      conversation(resumed)
+        .slice(conversation(live[1]!).length)
+        .map((message) => [message.role, message.content.map((block) => block.text)]),
+      [
+        ["assistant", ["done after record alpha"]],
+        ["user", ["And again?"]],
+      ],
+    );
+    assert.ok(cleanedUp(spawned));
   });
-  await second.session.prompt("And again?");
-  await second.close();
-  const resumed = api.captured.find(isTurn)!;
-  const before = withoutCacheMarks(live[1]!);
-  const after = withoutCacheMarks(resumed);
-  assert.deepEqual(
-    after.slice(0, before.length),
-    before,
-    "the next turn's request starts with the previous request byte for byte, so its prompt cache is read",
-  );
-  assert.deepEqual(
-    conversation(resumed)
-      .slice(conversation(live[1]!).length)
-      .map((message) => [message.role, message.content.map((block) => block.text)]),
-    [
-      ["assistant", ["done after record alpha"]],
-      ["user", ["And again?"]],
-    ],
-  );
-  assert.ok(cleanedUp(spawned));
-});
 
 test("the real binary sends Pi's output ceiling and thinking defaults, and stops at the ceiling as Pi does", async (t) => {
   const api = await mockMessagesApi(t, { truncate: true });

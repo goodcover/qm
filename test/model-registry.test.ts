@@ -45,46 +45,50 @@ test("gpt-6-astra is offered with its published context, output ceiling, and rat
   ]);
 });
 
-test("Opus 5.5 inherits adaptive thinking without off, with its own rates and limits", () => {
-  const model = resolveModel("claude-opus-5-5");
-  assert.ok(model);
-  assert.equal(model.provider, "anthropic");
-  assert.equal(model.api, "anthropic-messages");
-  assert.equal(model.reasoning, true);
-  assert.deepEqual(model.input, ["text", "image"]);
-  assert.equal(model.contextWindow, 1_000_000);
-  assert.equal(model.maxTokens, 128_000);
-  assert.deepEqual(model.cost, { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5, tiers: undefined });
-  assert.deepEqual(model.thinkingLevelMap, { xhigh: "xhigh", max: "max", off: null });
-  assert.deepEqual(model.compat, {
-    forceAdaptiveThinking: true,
-    supportsTemperature: false,
-    supportsStrictTools: true,
-    supportsForcedToolChoice: false,
+for (const [id, label, fast] of [
+  ["claude-opus-5-6", "Opus 5.6", false],
+  ["claude-opus-5-5", "Opus 5.5", true],
+] as const) {
+  test(`${label} inherits adaptive thinking without off, with its own rates and limits`, () => {
+    const model = resolveModel(id);
+    assert.ok(model);
+    assert.equal(model.provider, "anthropic");
+    assert.equal(model.api, "anthropic-messages");
+    assert.equal(model.reasoning, true);
+    assert.deepEqual(model.input, ["text", "image"]);
+    assert.equal(model.contextWindow, 1_000_000);
+    assert.equal(model.maxTokens, 128_000);
+    assert.deepEqual(model.cost, { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5, tiers: undefined });
+    assert.deepEqual(model.thinkingLevelMap, { xhigh: "xhigh", max: "max", off: null });
+    assert.deepEqual(model.compat, {
+      forceAdaptiveThinking: true,
+      supportsTemperature: false,
+      supportsStrictTools: true,
+      supportsForcedToolChoice: false,
+    });
+    assert.equal(resolveModel("claude-opus-4-8")?.thinkingLevelMap?.off, undefined);
+    assert.equal(resolveModel("claude-opus-5")?.thinkingLevelMap?.off, undefined);
+    model.thinkingLevelMap!.xhigh = "high";
+    assert.equal(resolveModel(id)?.thinkingLevelMap?.xhigh, "xhigh");
+    assert.equal(resolveModel("claude-opus-4-8")?.thinkingLevelMap?.xhigh, "xhigh");
   });
-  assert.equal(resolveModel("claude-opus-4-8")?.thinkingLevelMap?.off, undefined);
-  assert.equal(resolveModel("claude-opus-5")?.thinkingLevelMap?.off, undefined);
-  model.thinkingLevelMap!.xhigh = "high";
-  assert.equal(resolveModel("claude-opus-5-5")?.thinkingLevelMap?.xhigh, "xhigh");
-  assert.equal(resolveModel("claude-opus-4-8")?.thinkingLevelMap?.xhigh, "xhigh");
-});
 
-test("Opus 5.5 is selectable with compatible credentials, without changing defaults", () => {
-  const id = "claude-opus-5-5";
-  assert.ok(SELECTABLE_BASE_MODELS.some((model) => model.id === id));
-  assert.ok(FAST_MODE_MODEL_IDS.includes(id));
-  assert.equal(safeModelMetadata(id)?.label, "Opus 5.5");
-  assert.equal(modelSupported(id), true);
-  assert.equal(defaultModel(), "claude-opus-5");
-  assert.match(
-    validateWebTurnModelOptions({ model: id }, [id], { anthropic: false, openai: true, openrouter: false }) ?? "",
-    /provider isn't configured/,
-  );
-  assert.equal(
-    validateWebTurnModelOptions({ model: id }, [id], { anthropic: true, openai: false, openrouter: false }),
-    null,
-  );
-});
+  test(`${label} is selectable with compatible credentials, without changing defaults`, () => {
+    assert.ok(SELECTABLE_BASE_MODELS.some((model) => model.id === id));
+    assert.equal(FAST_MODE_MODEL_IDS.includes(id), fast);
+    assert.equal(safeModelMetadata(id)?.label, label);
+    assert.equal(modelSupported(id), true);
+    assert.equal(defaultModel(), "claude-opus-5");
+    assert.match(
+      validateWebTurnModelOptions({ model: id }, [id], { anthropic: false, openai: true, openrouter: false }) ?? "",
+      /provider isn't configured/,
+    );
+    assert.equal(
+      validateWebTurnModelOptions({ model: id }, [id], { anthropic: true, openai: false, openrouter: false }),
+      null,
+    );
+  });
+}
 
 test("Sonnet 5.5 never turns thinking off, rejects temperature and fast mode, and leaves defaults alone", () => {
   const id = "claude-sonnet-5-5";

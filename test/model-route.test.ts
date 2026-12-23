@@ -390,7 +390,7 @@ test("a Claude subscription turn honors adaptive and provider-default effort and
   assert.equal(claudeCode.calls.length, 3, "no Claude Code query starts in fast mode");
 });
 
-test("a company Claude subscription serves Claude Fable 5.2 through Claude Code and refuses its fast mode", async (t) => {
+test("a company Claude subscription serves Claude Opus 5.6 and Fable 5.2 through Claude Code and refuses fast mode", async (t) => {
   const claudeCode = await installFakeClaudeCode(() => ({ text: "done" }));
   t.after(claudeCode.restore);
   const agent = createAgent({
@@ -399,6 +399,7 @@ test("a company Claude subscription serves Claude Fable 5.2 through Claude Code 
   await withFetch(
     () => errorReply(401, "authentication_error", "the subscription token reached a provider API"),
     async (calls) => {
+      await turn(agent, "claude-opus-5-6", { effortLevel: "xhigh" });
       await turn(agent, "claude-fable-5-2", { effortLevel: "adaptive" });
       const fast = await turn(agent, "claude-fable-5-2", { fastMode: true }).then(
         () => assert.fail("fast mode is refused"),
@@ -411,7 +412,10 @@ test("a company Claude subscription serves Claude Fable 5.2 through Claude Code 
   );
   assert.deepEqual(
     claudeCode.calls.map((call) => [call.options.model, call.options.thinking?.type, call.options.effort]),
-    [["claude-fable-5-2", "adaptive", "high"]],
+    [
+      ["claude-opus-5-6", "adaptive", "xhigh"],
+      ["claude-fable-5-2", "adaptive", "high"],
+    ],
   );
 });
 

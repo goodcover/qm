@@ -57,7 +57,7 @@ test("anthropic-protocol providers produce anthropic-messages models with defaul
 });
 
 test("only Claude models that reject forced tool_choice stop forcing it, built in or behind a custom provider", () => {
-  const rejecting = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"];
+  const rejecting = ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"];
   const ids = [...rejecting, "claude-fable-5", "claude-opus-5", "claude-haiku-5-5"];
   setCustomProviders([
     {

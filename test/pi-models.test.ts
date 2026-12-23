@@ -94,6 +94,7 @@ test("the curated catalog contains only current model families", () => {
   assert.deepEqual(
     SELECTABLE_BASE_MODELS.map((model) => model.id),
     [
+      "claude-opus-5-6",
       "claude-opus-5-5",
       "claude-fable-5-2",
       "claude-fable-5-1",
