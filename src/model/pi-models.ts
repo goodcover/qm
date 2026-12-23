@@ -185,6 +185,10 @@ export function modelDisplayName(id: string): string {
   return overlayModel(id)?.name ?? REGISTRY_BY_ID.get(id)?.name ?? OPENROUTER_CATALOG_MODELS.get(id)?.name ?? id;
 }
 
+export function claudeCodeNeedsContextWindow(id: string): boolean {
+  return REGISTRY_BY_ID.get(id)?.claudeCodeNeedsContextWindow === true;
+}
+
 export const SELECTABLE_BASE_MODELS: ReadonlyArray<{ id: string; name: string }> = MODEL_REGISTRY.filter(
   (m) => m.base,
 ).map((m) => ({ id: m.id, name: m.name }));

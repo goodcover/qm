@@ -643,6 +643,8 @@ test("QM's thinking level reaches the wire through Claude Code as Pi's Anthropic
     await run.close();
   };
   const cases: Array<[string, ThinkingLevel]> = [
+    ["claude-opus-5-6", "xhigh"],
+    ["claude-opus-5-6", "off"],
     ["claude-opus-5-5", "high"],
     ["claude-opus-5-5", "off"],
     ["claude-sonnet-5", "low"],
@@ -664,5 +666,6 @@ test("QM's thinking level reaches the wire through Claude Code as Pi's Anthropic
     assert.equal(options.effort, piEffort ?? "high", label);
     assert.equal(env.ANTHROPIC_BETAS ?? "", pi.beta.includes("thinking-binding") ? pi.beta : "", label);
     assert.equal(env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, String(pi.body.max_tokens), label);
+    assert.equal(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, modelId === "claude-opus-5-6" ? "1000000" : undefined, label);
   }
 });

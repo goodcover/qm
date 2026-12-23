@@ -7,6 +7,7 @@ export interface ModelEntry {
   buttonLabel?: string;
   base: boolean;
   auxiliary?: boolean;
+  claudeCodeNeedsContextWindow?: true;
   request?: { model: string; service_tier: "ultrafast" };
   clone?: {
     template: string;
@@ -37,6 +38,24 @@ const GPT_56_CLONE = {
 } as const;
 
 export const MODEL_REGISTRY: readonly ModelEntry[] = [
+  {
+    id: "claude-opus-5-6",
+    name: "Claude Opus 5.6",
+    fastMode: false,
+    base: true,
+    claudeCodeNeedsContextWindow: true,
+    clone: {
+      template: "claude-opus-4-8",
+      thinkingLevelMap: { off: null },
+      supportsForcedToolChoice: false,
+      input: 4,
+      output: 20,
+      cacheRead: 0.2,
+      cacheWrite: 5,
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+    },
+  },
   {
     id: "claude-opus-5-5",
     name: "Claude Opus 5.5",
