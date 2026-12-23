@@ -24,6 +24,7 @@ import { anthropicMessage } from "./support/gateway-stream.ts";
 
 const TOKEN = "sk-ant-oat01-binary-contract-test";
 const PRODUCTION_MODEL = "claude-opus-5-5";
+const LONG_CONTEXT_TOKENS = 250_000;
 
 type WireMessage = { role: string; content: string | Block[] };
 interface Captured {
@@ -67,7 +68,7 @@ function truncatedToolCall(model: string): string {
 
 function reply(model: string, block: Block, stop: string): string {
   return anthropicMessage(model, [block], stop, {
-    input_tokens: 21,
+    input_tokens: LONG_CONTEXT_TOKENS,
     output_tokens: 1,
     cache_read_input_tokens: 0,
     cache_creation_input_tokens: 0,

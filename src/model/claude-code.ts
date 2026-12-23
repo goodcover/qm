@@ -50,7 +50,7 @@ import { hashId } from "../util/crypto.ts";
 import { asError, errMessage, swallow } from "../util/errors.ts";
 import { isClaudeSubscriptionToken } from "./claude-subscription.ts";
 import { applyThinkingBinding, withRequestHeaders, zeroUsage } from "./model-runtime.ts";
-import { modelSupportsAdaptiveThinking } from "./pi-models.ts";
+import { claudeCodeNeedsContextWindow, modelSupportsAdaptiveThinking } from "./pi-models.ts";
 
 const SERVER = "qm";
 const TOOL_PREFIX = `mcp__${SERVER}__`;
@@ -469,6 +469,9 @@ function wireOptions(
     options,
     env: {
       ...(betas ? { ANTHROPIC_BETAS: betas } : {}),
+      ...(claudeCodeNeedsContextWindow(model.id)
+        ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(model.contextWindow) }
+        : {}),
       ...(Object.keys(extraBody).length ? { CLAUDE_CODE_EXTRA_BODY: JSON.stringify(extraBody) } : {}),
     },
   };

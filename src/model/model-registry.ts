@@ -7,6 +7,7 @@ export interface ModelEntry {
   buttonLabel?: string;
   base: boolean;
   auxiliary?: boolean;
+  claudeCodeNeedsContextWindow?: true;
   request?: { model: string; service_tier: "ultrafast" };
   clone?: {
     template: string;
@@ -42,6 +43,7 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
     name: "Claude Opus 5.6",
     fastMode: false,
     base: true,
+    claudeCodeNeedsContextWindow: true,
     clone: {
       template: "claude-opus-4-8",
       thinkingLevelMap: { off: null },
