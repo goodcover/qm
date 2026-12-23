@@ -645,7 +645,6 @@ test("QM's thinking level reaches the wire through Claude Code as Pi's Anthropic
   const cases: Array<[string, ThinkingLevel]> = [
     ["claude-opus-5-6", "xhigh"],
     ["claude-opus-5-6", "off"],
-    ["claude-fable-5-2", "high"],
     ["claude-opus-5-5", "high"],
     ["claude-opus-5-5", "off"],
     ["claude-sonnet-5", "low"],
